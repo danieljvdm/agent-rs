@@ -485,7 +485,7 @@ impl Application {
             // The public checkpoint API fences the read/decide/write race with a worker
             // or cancellation. `Host::resolve` cannot be told the revision the user saw,
             // so this commits directly, and the host discovers it on its next poll.
-            self.store.commit(&mut state).await
+            self.store.commit(&state).await.map(|_| ())
         }
     }
 

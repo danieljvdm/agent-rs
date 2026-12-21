@@ -172,19 +172,16 @@ async fn ownership_is_exclusive_per_schema_and_released_by_close() {
         .accept(&agent, "c", "key", json!(1), None)
         .await
         .unwrap();
-    let mut stale = store.claim(id).await.unwrap();
+    let stale = store.claim(id).await.unwrap();
     store.close().await.unwrap();
     assert!(matches!(store.lease(), Err(Error::Storage(_))));
-    assert!(matches!(
-        store.commit(&mut stale).await,
-        Err(Error::Storage(_))
-    ));
+    assert!(matches!(store.commit(&stale).await, Err(Error::Storage(_))));
     // An orderly close releases ownership before it returns.
     let replacement = fixture.open().await.unwrap();
     assert_eq!(replacement.status(id).await.unwrap().input, json!(1));
     replacement.claim(id).await.unwrap();
     assert!(matches!(
-        replacement.commit(&mut stale).await,
+        replacement.commit(&stale).await,
         Err(Error::Stale)
     ));
     replacement.close().await.unwrap();
@@ -233,10 +230,7 @@ async fn a_failed_write_rolls_back_checkpoint_history_and_operations_together() 
             is_error: false,
         }),
     ));
-    assert!(matches!(
-        store.commit(&mut state).await,
-        Err(Error::Storage(_))
-    ));
+    assert!(matches!(store.commit(&state).await, Err(Error::Storage(_))));
     assert_eq!(state.revision, revision);
     let retained = store.status(id).await.unwrap();
     assert_eq!(retained.phase, Phase::Ready);
@@ -252,7 +246,8 @@ async fn a_failed_write_rolls_back_checkpoint_history_and_operations_together() 
         ))
         .await
         .unwrap();
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert_eq!(store.history("c").await.unwrap().len(), 2);
     assert_eq!(store.operations(id).await.unwrap().len(), 1);
     assert!(matches!(store.position(id).await, Err(Error::NotFound)));
@@ -276,21 +271,20 @@ async fn commits_without_a_history_hint_append_each_entry_once() {
         results: vec![],
     };
     state.history.extend([exchange(1), exchange(2)]);
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     store.close().await.unwrap();
     // A new store has no hint for this run, so it sends the whole history; stored entries are
     // skipped and only the new one is appended.
     let store = fixture.open().await.unwrap();
     state.history.push(exchange(3));
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert_eq!(store.status(id).await.unwrap().history, state.history);
     assert_eq!(store.history("c").await.unwrap(), state.history);
     let mut shrunk = state.clone();
     shrunk.history.pop();
-    assert!(matches!(
-        store.commit(&mut shrunk).await,
-        Err(Error::Input(_))
-    ));
+    assert!(matches!(store.commit(&shrunk).await, Err(Error::Input(_))));
     store.close().await.unwrap();
 }
 
@@ -803,7 +797,8 @@ async fn children_are_written_only_behind_their_roots_fence() {
     state.children[0].state.usage.input_tokens = 7;
     state.children[0].state.revision += 1;
     let before = store.metrics();
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     let resent = since(store.metrics(), before);
     // The refused statement, the read that classifies it, and the whole resend.
     assert_eq!(resent.round_trips, 3);
@@ -827,7 +822,7 @@ async fn children_are_written_only_behind_their_roots_fence() {
     admitted.state.conversation_id = format!("child:{id}:other");
     stale.children.push(admitted.clone());
     stale.revision -= 1;
-    assert!(matches!(store.commit(&mut stale).await, Err(Error::Stale)));
+    assert!(matches!(store.commit(&stale).await, Err(Error::Stale)));
     let other = admitted.state.id.to_string();
     for (table, column) in [
         ("runs", "id"),
@@ -858,10 +853,7 @@ async fn children_are_written_only_behind_their_roots_fence() {
     let mut shrunk = state.clone();
     shrunk.children[0].state.history.clear();
     shrunk.children[0].state.revision += 1;
-    assert!(matches!(
-        store.commit(&mut shrunk).await,
-        Err(Error::Input(_))
-    ));
+    assert!(matches!(store.commit(&shrunk).await, Err(Error::Input(_))));
     assert_eq!(store.position(id).await.unwrap().revision, state.revision);
     store.close().await.unwrap();
 }

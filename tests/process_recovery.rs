@@ -363,7 +363,7 @@ struct BoundaryCheckpoint<'a> {
 }
 #[async_trait]
 impl Checkpoint for BoundaryCheckpoint<'_> {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
         // A child commits through its parent, so these are commits of the parent.
         let child_admitted = !state.children.is_empty();
         let child_complete =
@@ -371,16 +371,18 @@ impl Checkpoint for BoundaryCheckpoint<'_> {
         if (matches!(self.config.crash, CrashPoint::BeforeChildAdmission) && child_admitted)
             || (matches!(self.config.crash, CrashPoint::BeforeChildCompletion) && child_complete)
         {
-            return park(self.config, self.store, state.id).await;
+            park(self.config, self.store, state.id).await?;
+            unreachable!("park never returns Ok")
         }
         let outcome = state.operations.iter().any(|operation| {
             operation.call.id == "mutate"
                 && matches!(operation.status, OperationStatus::Complete(_))
         });
         if matches!(self.config.crash, CrashPoint::BeforeOutcome) && outcome {
-            return park(self.config, self.store, state.id).await;
+            park(self.config, self.store, state.id).await?;
+            unreachable!("park never returns Ok")
         }
-        self.store.commit(state).await?;
+        let committed = self.store.commit(state).await?;
         let at_boundary = match self.config.crash {
             CrashPoint::ModelIntent => matches!(state.phase, Phase::ModelInFlight),
             CrashPoint::ToolIntent => state
@@ -395,7 +397,7 @@ impl Checkpoint for BoundaryCheckpoint<'_> {
         if at_boundary {
             park(self.config, self.store, state.id).await?;
         }
-        Ok(())
+        Ok(committed)
     }
 }
 fn ready(state: &RunState, condition: ReadyWhen) -> bool {

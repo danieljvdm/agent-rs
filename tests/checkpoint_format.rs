@@ -343,6 +343,32 @@ async fn opening_foreign_or_unsupported_sqlite_file_leaves_it_untouched() {
     assert_eq!(mode, "delete");
 }
 
+#[test]
+fn legacy_uuid_json_round_trips_transparently_with_newtype_ids() {
+    let raw = "01234567-89ab-cdef-0123-456789abcdef";
+    let run_id: RunId = serde_json::from_str(&format!("\"{raw}\"")).unwrap();
+    let steering_id: SteeringId = serde_json::from_str(&format!("\"{raw}\"")).unwrap();
+    assert_eq!(
+        serde_json::to_string(&run_id).unwrap(),
+        format!("\"{raw}\"")
+    );
+    assert_eq!(
+        serde_json::to_string(&steering_id).unwrap(),
+        format!("\"{raw}\"")
+    );
+    let entry: HistoryEntry = serde_json::from_str(&format!(
+        r#"{{"Steering":{{"id":"{raw}","instruction":"stay on topic"}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        entry,
+        HistoryEntry::Steering {
+            id: steering_id,
+            instruction: "stay on topic".into(),
+        }
+    );
+}
+
 #[tokio::test]
 async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() {
     fn nest(depth: usize) -> serde_json::Value {
@@ -486,7 +512,8 @@ async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() 
         .unwrap();
     let mut seed_state = db.claim(seed_id).await.unwrap();
     seed_state.phase = Phase::Settled(Settlement::Cancelled);
-    db.commit(&mut seed_state).await.unwrap();
+    let outcome = db.commit(&seed_state).await.unwrap();
+    seed_state.apply_commit(outcome).unwrap();
     db.close().await.unwrap();
 
     // Populate pre-upgrade rows at depth 65 (fast path) and 113 (envelope-verified legacy path),
@@ -603,7 +630,7 @@ async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() 
         OperationStatus::Pending,
     ));
     assert!(matches!(
-        db.commit(&mut bad_op_state).await,
+        db.commit(&bad_op_state).await,
         Err(Error::Input(_))
     ));
     db.close().await.unwrap();

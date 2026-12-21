@@ -32,7 +32,7 @@ fn call(name: &str) -> ModelResponse {
 struct LoseOutcome<'a, S>(&'a S);
 #[async_trait]
 impl<S: DurableStore> Checkpoint for LoseOutcome<'_, S> {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
         if state
             .operations
             .iter()

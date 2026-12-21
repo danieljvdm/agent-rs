@@ -1,5 +1,5 @@
 //! Application metadata and a write-ahead admission journal. Never edits engine tables.
-use agent_rs::{Error, Result};
+use agent_rs::{Error, Result, RunId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,7 +42,7 @@ pub(crate) struct Admission {
     pub conversation_id: Uuid,
     pub submission: Submission,
     pub binding: Value,
-    pub run_id: Option<Uuid>,
+    pub run_id: Option<RunId>,
     pub rejection: Option<String>,
 }
 
@@ -243,7 +243,7 @@ impl Catalog {
         }).await
     }
 
-    pub async fn accepted(&self, sequence: i64, run_id: Uuid) -> Result<()> {
+    pub async fn accepted(&self, sequence: i64, run_id: RunId) -> Result<()> {
         let run_id = encode(&run_id)?;
         self.call(move |connection| {
             connection
@@ -283,7 +283,7 @@ impl Catalog {
         .await
     }
 
-    pub async fn by_run(&self, run_id: Uuid) -> Result<Admission> {
+    pub async fn by_run(&self, run_id: RunId) -> Result<Admission> {
         let run_id = encode(&run_id)?;
         self.call(move |connection| {
             connection.query_row("SELECT sequence,conversation_id,submission,binding,run_id,rejection FROM admissions WHERE run_id=?1", [run_id], admission).optional().map_err(Error::storage)?.ok_or(Error::NotFound)

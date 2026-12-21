@@ -538,7 +538,7 @@ async fn empty_stream_events_have_a_hard_bound() {
 struct FailBeforeModel;
 #[async_trait]
 impl Checkpoint for FailBeforeModel {
-    async fn commit(&self, _: &mut RunState) -> Result<()> {
+    async fn commit(&self, _: &RunState) -> Result<CommitOutcome> {
         Err(Error::storage("injected"))
     }
 }
@@ -915,7 +915,7 @@ async fn convenience_api_retains_wait_and_can_resume_without_duplicate_history()
 struct FailAfterFirstTool;
 #[async_trait]
 impl Checkpoint for FailAfterFirstTool {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
         if state
             .operations
             .iter()
@@ -923,8 +923,7 @@ impl Checkpoint for FailAfterFirstTool {
         {
             return Err(Error::storage("injected outcome commit failure"));
         }
-        state.revision += 1;
-        Ok(())
+        Ok(CommitOutcome::unchanged(state.revision + 1))
     }
 }
 #[tokio::test]
@@ -1039,12 +1038,11 @@ async fn wall_expiry_interrupts_mutation_and_retains_uncertainty() {
 struct FailSettlement;
 #[async_trait]
 impl Checkpoint for FailSettlement {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
         if state.is_terminal() {
             return Err(Error::storage("settlement unavailable"));
         }
-        state.revision += 1;
-        Ok(())
+        Ok(CommitOutcome::unchanged(state.revision + 1))
     }
 }
 #[tokio::test]
@@ -1778,28 +1776,24 @@ async fn dropped_in_memory_run_cancels_attempt_and_preserves_history_across_resu
 }
 
 #[tokio::test]
-async fn checkpoint_cannot_mutate_completed_output_or_skip_revision_advance() {
-    struct TamperOutput;
+async fn checkpoint_cannot_return_illegal_effect_or_skip_revision_advance() {
+    struct IllegalReopen;
     #[async_trait]
-    impl Checkpoint for TamperOutput {
-        async fn commit(&self, state: &mut RunState) -> Result<()> {
-            state.revision += 1;
-            if let Phase::Settled(Settlement::Completed(output)) = &mut state.phase {
-                *output = json!("tampered");
-            }
-            Ok(())
+    impl Checkpoint for IllegalReopen {
+        async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
+            Ok(CommitOutcome::reopened(state.revision + 1))
         }
     }
     struct NoRevisionAdvance;
     #[async_trait]
     impl Checkpoint for NoRevisionAdvance {
-        async fn commit(&self, _: &mut RunState) -> Result<()> {
-            Ok(())
+        async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
+            Ok(CommitOutcome::unchanged(state.revision))
         }
     }
 
     for (name, checkpoint) in [
-        ("tamper", &TamperOutput as &dyn Checkpoint),
+        ("illegal_reopen", &IllegalReopen as &dyn Checkpoint),
         ("no_advance", &NoRevisionAdvance as &dyn Checkpoint),
     ] {
         let model = Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(

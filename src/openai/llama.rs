@@ -266,7 +266,7 @@ mod tests {
     use std::sync::Arc;
 
     fn request(schema: Value, history: Vec<HistoryEntry>) -> ModelRequest {
-        let mut request = ModelRequest::new(uuid::Uuid::nil(), history);
+        let mut request = ModelRequest::new(crate::RunId::nil(), history);
         request.instructions = "Be brief.".into();
         request.output_schema = Arc::new(schema);
         request.max_response_bytes = 4096;
@@ -408,7 +408,7 @@ mod tests {
                     ],
                 },
                 HistoryEntry::Steering {
-                    id: uuid::Uuid::nil(),
+                    id: crate::SteeringId::nil(),
                     instruction: "Only alpha matters.".into(),
                 },
             ],

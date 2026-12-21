@@ -134,23 +134,36 @@ pub struct CalendarDay {
     pub meetings: Vec<Meeting>,
 }
 
-/// A reminder the provider holds.
-///
-/// When returned by `create_reminder` or [`GoogleCalendar::reconcile`], the event was checked
-/// against the approved call arguments. When returned by [`GoogleCalendar::reminders`], it is a
-/// provider observation checked against the provider's own private metadata markers (not against
-/// an independent local approval store).
+/// A reminder the provider holds, verified against the approved call arguments by
+/// `create_reminder` or [`GoogleCalendar::reconcile`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReminderReceipt {
     /// The provider's event ID, derived from the scope and the idempotency key.
     pub reminder_id: String,
-    /// The event's title (verified against the approved call for `create_reminder`/`reconcile`,
-    /// or against the provider's recorded metadata for `reminders`).
+    /// The approved reminder title.
     pub title: String,
-    /// The reminder time, as recorded when created.
+    /// The approved reminder time, as recorded when created.
     pub at: String,
     /// The idempotency key of the call that created it.
+    pub idempotency_key: String,
+}
+
+/// A reminder observed from the provider via [`GoogleCalendar::reminders`].
+///
+/// Unlike [`ReminderReceipt`], an `ObservedReminder` is verified only against provider-stored
+/// private metadata markers rather than an independently recorded approved [`Operation`]. Use
+/// [`GoogleCalendar::reconcile`] when reconciling an uncertain write against local approval state.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ObservedReminder {
+    /// The provider's event ID, derived from the scope and the idempotency key.
+    pub reminder_id: String,
+    /// The event's title as observed on the provider (consistent with `agentRsTitle` when present).
+    pub title: String,
+    /// The reminder time recorded in the provider's private metadata.
+    pub at: String,
+    /// The idempotency key recorded in the provider's private metadata.
     pub idempotency_key: String,
 }
 
@@ -490,7 +503,7 @@ impl GoogleCalendar {
     /// without `agentRsTitle` support (such as `0.2.4` or `0.2.5`) after creating reminders with
     /// `agentRsTitle` will cause that older release to reject those newer events because it
     /// expects the older 4-key private metadata map.
-    pub async fn reminders(&self, cancel: &CancellationToken) -> Result<Vec<ReminderReceipt>> {
+    pub async fn reminders(&self, cancel: &CancellationToken) -> Result<Vec<ObservedReminder>> {
         let filter = format!("agentRsScope={}", self.scope_id);
         let events = self
             .list(
@@ -500,7 +513,7 @@ impl GoogleCalendar {
             )
             .await?
             .map_err(|status| protocol(format!("HTTP status {}", status.as_u16())))?;
-        let mut receipts = Vec::new();
+        let mut observed = Vec::new();
         for event in events {
             let private = &event["extendedProperties"]["private"];
             let key = field(private, "agentRsKey")?;
@@ -512,9 +525,15 @@ impl GoogleCalendar {
                 title: title.into(),
                 at: field(private, "agentRsAt")?.into(),
             };
-            receipts.push(self.match_receipt(&event, &args, key)?);
+            let receipt = self.match_receipt(&event, &args, key)?;
+            observed.push(ObservedReminder {
+                reminder_id: receipt.reminder_id,
+                title: receipt.title,
+                at: receipt.at,
+                idempotency_key: receipt.idempotency_key,
+            });
         }
-        Ok(receipts)
+        Ok(observed)
     }
 
     /// The event to insert, or why the arguments are rejected before anything is sent.

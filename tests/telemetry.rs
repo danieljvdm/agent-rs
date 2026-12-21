@@ -718,12 +718,12 @@ struct DispatchSnapshot {
 }
 #[async_trait]
 impl Checkpoint for DispatchSnapshot {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
-        state.revision += 1;
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
+        let revision = state.revision + 1;
         let target = if self.child {
             state.children.first().map(|child| &*child.state)
         } else {
-            Some(&*state)
+            Some(state)
         };
         if target.is_some_and(|run| {
             run.operations
@@ -732,10 +732,12 @@ impl Checkpoint for DispatchSnapshot {
         }) {
             let mut saved = self.saved.lock().unwrap();
             if saved.is_none() {
-                *saved = Some(state.clone());
+                let mut snapshot = state.clone();
+                snapshot.revision = revision;
+                *saved = Some(snapshot);
             }
         }
-        Ok(())
+        Ok(CommitOutcome::unchanged(revision))
     }
 }
 fn completed_tool(name: &str, retry: RetryPolicy) -> Arc<dyn Tool> {

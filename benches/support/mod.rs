@@ -637,8 +637,8 @@ pub mod durable {
     }
     #[async_trait]
     impl Checkpoint for StopAfterRound {
-        async fn commit(&self, state: &mut RunState) -> Result<()> {
-            self.store.commit(state).await?;
+        async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
+            let outcome = self.store.commit(state).await?;
             if matches!(state.phase, Phase::Ready)
                 && state.history.iter().any(|entry| {
                     matches!(entry,
@@ -647,7 +647,7 @@ pub mod durable {
             {
                 return Err(Error::Interrupted);
             }
-            Ok(())
+            Ok(outcome)
         }
     }
     pub struct RecoveryTemplate {

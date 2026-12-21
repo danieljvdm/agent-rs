@@ -215,7 +215,7 @@ fn retain(retained: &mut Vec<Operation>, operations: &[Operation]) {
 
 #[async_trait]
 impl Checkpoint for MemoryStore {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<crate::CommitOutcome> {
         let mut inner = self.lock()?;
         let run = inner.run(state.id)?;
         let stored = &run.state;
@@ -272,24 +272,36 @@ impl Checkpoint for MemoryStore {
         // The steering changes `Checkpoint` allows, after the last step that can fail.
         let boundary = Boundary::of(state);
         let mut queued = run.steering.iter_mut().filter(|s| s.applied.is_none());
-        match boundary {
+        let (phase, outcome) = match boundary {
             Boundary::Apply => {
+                let mut applied = Vec::new();
                 for steered in queued {
                     let entry = steered.accepted.entry();
                     steered.applied = Some(revision);
                     appended.push(entry.clone());
-                    state.history.push(entry);
+                    applied.push(entry);
                 }
+                let outcome = if applied.is_empty() {
+                    crate::CommitOutcome::unchanged(revision)
+                } else {
+                    crate::CommitOutcome::steered(revision, applied)
+                };
+                (state.phase.clone(), outcome)
             }
-            Boundary::Reopen if queued.next().is_some() => state.phase = Phase::Ready,
-            Boundary::Reopen | Boundary::None => (),
-        }
+            Boundary::Reopen if queued.next().is_some() => {
+                (Phase::Ready, crate::CommitOutcome::reopened(revision))
+            }
+            Boundary::Reopen | Boundary::None => (
+                state.phase.clone(),
+                crate::CommitOutcome::unchanged(revision),
+            ),
+        };
         // Copy progress only: acceptance fields in the caller's state are never persisted.
         let stored = &mut run.state;
         stored.revision = revision;
         stored.history.extend(appended.iter().cloned());
         stored.cancel_requested = state.cancel_requested;
-        stored.phase = state.phase.clone();
+        stored.phase = phase;
         stored.usage = state.usage.clone();
         stored.pending_response = state.pending_response.clone();
         stored.operations = state.operations.clone();
@@ -298,8 +310,7 @@ impl Checkpoint for MemoryStore {
             merge_child(&mut stored.children, *index, &state.children[*index]);
         }
         inner.persist(state.id, appended, false, children);
-        state.revision = revision;
-        Ok(())
+        Ok(outcome)
     }
 }
 

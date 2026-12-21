@@ -101,7 +101,7 @@ impl Journal {
 }
 #[async_trait]
 impl Checkpoint for Journal {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
         let ids = |wanted: fn(&OperationStatus) -> bool| {
             state
                 .operations
@@ -115,8 +115,7 @@ impl Checkpoint for Journal {
             pending: ids(|status| matches!(status, OperationStatus::Pending)),
             active_ms: state.usage.active_ms,
         });
-        state.revision += 1;
-        Ok(())
+        Ok(CommitOutcome::unchanged(state.revision + 1))
     }
 }
 
@@ -341,7 +340,7 @@ struct FailAfterOutcome {
 }
 #[async_trait]
 impl Checkpoint for FailAfterOutcome {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
         if state
             .operations
             .iter()

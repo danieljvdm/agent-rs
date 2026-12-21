@@ -66,7 +66,7 @@ impl Authorizer for BrokenAuthorizer {
 struct FailingCheckpoint(fn() -> Error);
 #[async_trait]
 impl Checkpoint for FailingCheckpoint {
-    async fn commit(&self, _: &mut RunState) -> Result<()> {
+    async fn commit(&self, _: &RunState) -> Result<CommitOutcome> {
         Err((self.0)())
     }
 }

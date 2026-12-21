@@ -70,7 +70,7 @@ impl Client {
         let reply = self.send(Method::POST, path, Some(TOKEN), Some(body)).await;
         (reply.status, reply.body)
     }
-    async fn wait(&self, id: Uuid, predicate: impl Fn(&Value) -> bool) -> Value {
+    async fn wait(&self, id: RunId, predicate: impl Fn(&Value) -> bool) -> Value {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let state = self.get(&format!("/api/runs/{id}")).await;
@@ -83,7 +83,7 @@ impl Client {
         .await
         .expect("run did not reach its expected durable state")
     }
-    async fn decide(&self, id: Uuid, decision: &Value, value: Value) -> StatusCode {
+    async fn decide(&self, id: RunId, decision: &Value, value: Value) -> StatusCode {
         self.post(&format!("/api/runs/{id}/resolve"), json!({
             "call_id": decision["call_id"], "generation": decision["generation"], "revision": decision["revision"], "decision": value,
         })).await.0
@@ -99,7 +99,7 @@ impl Client {
         assert_eq!(status, StatusCode::CREATED, "{response}");
         conversation
     }
-    async fn submit(&self, title: &str) -> (Uuid, Uuid) {
+    async fn submit(&self, title: &str) -> (Uuid, RunId) {
         let conversation = self.create_conversation(title).await;
         let (status, response) = self
             .post(
@@ -113,7 +113,7 @@ impl Client {
             serde_json::from_value(response["run_id"].clone()).unwrap(),
         )
     }
-    async fn answer(&self, id: Uuid, original: &Value, value: Value) -> StatusCode {
+    async fn answer(&self, id: RunId, original: &Value, value: Value) -> StatusCode {
         // A tool can publish its wait before its final usage-accounting checkpoint.
         // On a fenced conflict, re-review the exact same question before resubmitting.
         let mut current = original.clone();
@@ -658,7 +658,7 @@ async fn admission_journal_recovers_on_both_sides_of_host_acceptance() {
                     .get(&format!("/api/conversations/{conversation}"))
                     .await;
                 if let Some(id) = snapshot["submissions"]["items"][0]["run"]["id"].as_str() {
-                    break Uuid::parse_str(id).unwrap();
+                    break RunId::parse_str(id).unwrap();
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -991,7 +991,7 @@ async fn killed_process_restores_uncertainty_without_repeating_the_effect() {
         .unwrap();
     let mut owner = Process(child);
     // The owner accepted the run over HTTP and recorded the effect, but never its outcome.
-    let id: Uuid = tokio::time::timeout(Duration::from_secs(15), async {
+    let id: RunId = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(id) = std::fs::read_to_string(&run_file)
                 && std::fs::read(&receipts).ok().as_deref() == Some(b"receipt\n")

@@ -1355,7 +1355,7 @@ async fn steering_allocation_budget() {
     prepared
         .history
         .extend((0..16).map(|n| HistoryEntry::Steering {
-            id: RunId::from_u128(n),
+            id: SteeringId::from_u128(n),
             instruction: format!("{n:02} {}", "steer".repeat(12)),
         }));
     let control = RunControl::default();

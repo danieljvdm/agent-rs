@@ -699,7 +699,7 @@ impl Journal {
 }
 #[async_trait]
 impl Checkpoint for Journal {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
         if self.fail_after_child_progress
             && state.children.iter().any(|c| c.state.history.len() > 1)
         {
@@ -716,8 +716,7 @@ impl Checkpoint for Journal {
             .lock()
             .unwrap()
             .push(Snapshot { admitted, children });
-        state.revision += 1;
-        Ok(())
+        Ok(CommitOutcome::unchanged(state.revision + 1))
     }
 }
 /// Records, at each child model call, what its parent's last checkpoint held.
@@ -889,7 +888,7 @@ async fn delegation_budget_enforces_parent_cap_across_orders_and_sibling_returns
     }
     #[async_trait]
     impl Checkpoint for BoundCheck {
-        async fn commit(&self, state: &mut RunState) -> Result<()> {
+        async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
             assert!(
                 state.usage.tool_calls <= self.cap,
                 "checkpoint exceeded tool_calls cap {}: used {}",
@@ -897,8 +896,7 @@ async fn delegation_budget_enforces_parent_cap_across_orders_and_sibling_returns
                 state.usage.tool_calls
             );
             self.checkpoints.fetch_add(1, Ordering::SeqCst);
-            state.revision += 1;
-            Ok(())
+            Ok(CommitOutcome::unchanged(state.revision + 1))
         }
     }
 
@@ -1305,7 +1303,8 @@ mod durable {
             let child = &mut state.children[0].state;
             child.operations[0].status = OperationStatus::Dispatched;
             child.revision += 1;
-            store.commit(&mut state).await.unwrap();
+            let outcome = store.commit(&state).await.unwrap();
+            state.apply_commit(outcome).unwrap();
             assert!(store.due(now(), 10).await.unwrap().is_empty());
             assert!(store.status(id).await.unwrap().needs_recovery());
             if repair {
@@ -1346,7 +1345,7 @@ mod durable {
     }
     #[async_trait]
     impl Checkpoint for CancelAdmission<'_> {
-        async fn commit(&self, state: &mut RunState) -> Result<()> {
+        async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
             if !state.children.is_empty() && !self.cancelled.swap(true, Ordering::SeqCst) {
                 self.store.request_cancel(state.id).await?;
             }
@@ -1493,20 +1492,23 @@ mod durable {
 // model adapter bindings.
 // ---------------------------------------------------------------------------------------------
 
-/// Commits like `MemoryCheckpoint`, but appends an instruction to a child's history, which no
-/// commit may do.
+/// Commits like `MemoryCheckpoint`, but reports `CommitEffect::Steered` during a child commit
+/// (`Phase::Tools`), which no commit may do.
 struct SteersAChild;
 #[async_trait]
 impl Checkpoint for SteersAChild {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
-        state.revision += 1;
-        if let Some(child) = state.children.first_mut() {
-            child.state.history.push(HistoryEntry::Steering {
-                id: SteeringId::new_v4(),
-                instruction: "injected".into(),
-            });
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
+        let revision = state.revision + 1;
+        if !state.children.is_empty() {
+            return Ok(CommitOutcome::steered(
+                revision,
+                vec![HistoryEntry::Steering {
+                    id: SteeringId::new_v4(),
+                    instruction: "injected".into(),
+                }],
+            ));
         }
-        Ok(())
+        Ok(CommitOutcome::unchanged(revision))
     }
 }
 #[tokio::test]

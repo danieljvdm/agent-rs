@@ -527,7 +527,8 @@ mod tests {
                 }
             }
             STATEMENTS.store(0, Ordering::Relaxed);
-            store.commit(&mut state).await.unwrap();
+            let outcome = store.commit(&state).await.unwrap();
+            state.apply_commit(outcome).unwrap();
             counts.push(STATEMENTS.load(Ordering::Relaxed));
         }
         store
@@ -649,7 +650,8 @@ mod tests {
             store.steer(id, "s", "focus".into()).await.unwrap();
             let mut state = store.claim(id).await.unwrap();
             state.phase = Phase::ModelInFlight;
-            store.commit(&mut state).await.unwrap();
+            let outcome = store.commit(&state).await.unwrap();
+            state.apply_commit(outcome).unwrap();
             assert!(
                 matches!(state.history[1], HistoryEntry::Steering { .. }),
                 "{names:?}"

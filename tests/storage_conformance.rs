@@ -175,13 +175,14 @@ async fn admission_and_fencing(fixture: &impl Fixture) {
     assert_eq!(current.generation, first.generation + 1);
     assert_eq!(current.revision, first.revision + 1);
     first.phase = Phase::Settled(Settlement::Completed(json!("stale")));
-    assert!(matches!(store.commit(&mut first).await, Err(Error::Stale)));
+    assert!(matches!(store.commit(&first).await, Err(Error::Stale)));
     assert_eq!(first.revision + 1, current.revision);
     // A commit persists progress only; acceptance data is fixed when the run is accepted.
     current.input = json!("rewritten");
     current.usage.model_calls = 1;
     let committed = current.revision + 1;
-    store.commit(&mut current).await.unwrap();
+    let outcome = store.commit(&current).await.unwrap();
+    current.apply_commit(outcome).unwrap();
     assert_eq!(current.revision, committed);
     let stored = store.status(id).await.unwrap();
     assert_eq!(stored.input, json!(1));
@@ -190,10 +191,7 @@ async fn admission_and_fencing(fixture: &impl Fixture) {
     assert_eq!(store.history("c").await.unwrap().len(), 1);
     let mut shrunk = current.clone();
     shrunk.history.clear();
-    assert!(matches!(
-        store.commit(&mut shrunk).await,
-        Err(Error::Input(_))
-    ));
+    assert!(matches!(store.commit(&shrunk).await, Err(Error::Input(_))));
     assert_eq!(store.status(id).await.unwrap().revision, committed);
 
     let old_position = CheckpointPosition::from(&current);
@@ -204,10 +202,7 @@ async fn admission_and_fencing(fixture: &impl Fixture) {
     store.request_cancel(id).await.unwrap();
     assert_eq!(store.position(id).await.unwrap(), cancelled);
     current.phase = Phase::Settled(Settlement::Completed(json!("late")));
-    assert!(matches!(
-        store.commit(&mut current).await,
-        Err(Error::Stale)
-    ));
+    assert!(matches!(store.commit(&current).await, Err(Error::Stale)));
     assert!(
         !store
             .record_error(id, old_position, "late failure".into())
@@ -318,7 +313,8 @@ async fn safe_replay_and_budgets(fixture: &impl Fixture) {
     state.pending_response = Some(ModelResponse::tools(
         state.operations.iter().map(|op| op.call.clone()).collect(),
     ));
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert_eq!(store.recovery_page(None, 10).await.unwrap(), vec![id]);
     let store = fixture.reopen(store).await;
     let mut host = start(&store, agent);
@@ -383,7 +379,8 @@ async fn hidden_dispatch_and_repair(fixture: &impl Fixture) {
     state.pending_response = Some(ModelResponse::tools(
         state.operations.iter().map(|op| op.call.clone()).collect(),
     ));
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert!(store.due(now_ms(), 10).await.unwrap().is_empty());
     assert_eq!(store.recovery_page(None, 1).await.unwrap(), vec![id]);
     assert!(store.recovery_page(Some(id), 1).await.unwrap().is_empty());
@@ -467,7 +464,8 @@ async fn history_is_ordered_and_context_is_bounded(fixture: &impl Fixture) {
             response: ModelResponse::final_output(json!(n)),
             results: vec![],
         });
-        store.commit(&mut state).await.unwrap();
+        let outcome = store.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         assert_eq!(store.status(id).await.unwrap().history, state.history);
         expected.extend(state.history);
     }
@@ -479,7 +477,8 @@ async fn history_is_ordered_and_context_is_bounded(fixture: &impl Fixture) {
     let mut state = store.claim(id).await.unwrap();
     assert_eq!(state.prior_context, expected);
     state.phase = Phase::Settled(Settlement::Cancelled);
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     let bounded = Agent::builder("bounded", Arc::new(ScriptedModel::new(vec![])))
         .instructions("test")
         .limits(Limits::default().with_max_context_bytes(512))
@@ -548,7 +547,8 @@ async fn prior_results_are_replaced_before_context_is_bounded(fixture: &impl Fix
         let mut state = store.claim(id).await.unwrap();
         state.phase = Phase::Settled(Settlement::Completed(json!(n)));
         state.history.push(page(n, json!("x".repeat(600))));
-        store.commit(&mut state).await.unwrap();
+        let outcome = store.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         recorded.extend(state.history);
         replaced.extend([
             HistoryEntry::Input(json!(n)),
@@ -580,7 +580,8 @@ async fn prior_results_are_replaced_before_context_is_bounded(fixture: &impl Fix
     let mut state = store.claim(id).await.unwrap();
     assert_eq!(state.prior_context, replaced);
     state.phase = Phase::Settled(Settlement::Cancelled);
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
 
     // Without a policy the same limit retains only the newest entries, as recorded.
     let id = store
@@ -620,7 +621,8 @@ async fn due_order_waits_and_expiry(fixture: &impl Fixture) {
             "wait",
             status,
         )];
-        store.commit(&mut state).await.unwrap();
+        let outcome = store.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         (id, state.wake_at())
     };
     let ready = store
@@ -906,7 +908,8 @@ async fn children_commit_with_their_root(fixture: &impl Fixture) {
     state.children[0].state.input = json!("rewritten");
     state.children[0].state.usage.input_tokens = 7;
     state.children[0].state.revision += 1;
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     let stored = store.status(id).await.unwrap();
     assert_eq!(stored.children[0].state.input, json!("task"));
     assert_eq!(stored.children[0].state.usage.input_tokens, 7);
@@ -932,7 +935,7 @@ async fn children_commit_with_their_root(fixture: &impl Fixture) {
         store.position(id).await.unwrap().revision,
         before.revision + 1
     );
-    assert!(matches!(store.commit(&mut state).await, Err(Error::Stale)));
+    assert!(matches!(store.commit(&state).await, Err(Error::Stale)));
     assert_eq!(store.due(now_ms(), 10).await.unwrap(), vec![id]);
 
     let store = fixture.reopen(store).await;
@@ -1011,10 +1014,7 @@ async fn precision_null_depth_ownership_and_key_order_idempotency(fixture: &impl
     let mut forged = state.clone();
     forged.conversation_id = "other-conversation".into();
     forged.history.push(HistoryEntry::Input(json!("leaked")));
-    assert!(matches!(
-        store.commit(&mut forged).await,
-        Err(Error::Input(_))
-    ));
+    assert!(matches!(store.commit(&forged).await, Err(Error::Input(_))));
     assert!(
         store
             .history("other-conversation")

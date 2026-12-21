@@ -220,9 +220,12 @@ struct Progress {
 }
 impl<'a> ProgressRef<'a> {
     fn of(state: &'a RunState) -> Self {
+        Self::with_phase(state, &state.phase)
+    }
+    fn with_phase(state: &'a RunState, phase: &'a Phase) -> Self {
         Self {
             cancel_requested: state.cancel_requested,
-            phase: &state.phase,
+            phase,
             usage: &state.usage,
             pending_response: &state.pending_response,
             operations: &state.operations,
@@ -259,13 +262,26 @@ impl Delta {
         wake_now: bool,
         steering: Boundary,
     ) -> Result<Self> {
+        Self::encode_phase(
+            state,
+            &state.phase,
+            revision,
+            history_from,
+            wake_now,
+            steering,
+        )
+    }
+    fn encode_phase(
+        state: &RunState,
+        phase: &Phase,
+        revision: u64,
+        history_from: usize,
+        wake_now: bool,
+        steering: Boundary,
+    ) -> Result<Self> {
         let progress = encode_checked::<Progress>(
-            &ProgressRef::of(state),
-            classify_progress_depth(
-                &state.phase,
-                state.pending_response.as_ref(),
-                &state.operations,
-            )?,
+            &ProgressRef::with_phase(state, phase),
+            classify_progress_depth(phase, state.pending_response.as_ref(), &state.operations)?,
         )?;
         let history = state.history[history_from..]
             .iter()
@@ -276,18 +292,31 @@ impl Delta {
             .iter()
             .map(|op| Ok((op.call.id.clone(), encode_checked_operation(op)?)))
             .collect::<Result<Vec<_>>>()?;
+        let settled = matches!(phase, Phase::Settled(_));
+        let wake_at = if wake_now
+            || (matches!(phase, Phase::Ready) && !matches!(state.phase, Phase::Ready))
+        {
+            Some(0)
+        } else {
+            sql_time(state.wake_at())
+        };
+        let recover = !settled
+            && (state
+                .operations
+                .iter()
+                .any(|op| matches!(op.status, crate::OperationStatus::Dispatched))
+                || state
+                    .children
+                    .iter()
+                    .any(|child| child.state.needs_recovery()));
         Ok(Self {
             id: state.id.to_string(),
             conversation: state.conversation_id.clone(),
             revision,
             progress,
-            settled: state.is_terminal(),
-            wake_at: if wake_now {
-                Some(0)
-            } else {
-                sql_time(state.wake_at())
-            },
-            recover: state.needs_recovery(),
+            settled,
+            wake_at,
+            recover,
             history_len: state.history.len(),
             history_from,
             history,
@@ -1418,14 +1447,24 @@ impl Checkpoint for SqliteStore {
     /// first statement and only for a dispatch or completion commit. A completion that finds
     /// some is rolled back and resent as `Ready`; the queue cannot drain in between, because only
     /// this run's dispatch commit applies it.
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
-        let fence = Fence::Commit(CheckpointPosition::from(&*state));
+    async fn commit(&self, state: &RunState) -> Result<crate::CommitOutcome> {
+        let fence = Fence::Commit(CheckpointPosition::from(state));
         let revision = store::advance(state.revision, "revision")?;
         let mut from = self.hinted(state);
-        let mut settled = None;
+        let mut reopened = false;
         let mut retried_children = false;
-        let result = loop {
-            let mut delta = Delta::encode(state, revision, from, false, Boundary::of(state))?;
+        let applied = loop {
+            let phase = if reopened {
+                &Phase::Ready
+            } else {
+                &state.phase
+            };
+            let boundary = if reopened {
+                Boundary::None
+            } else {
+                Boundary::of(state)
+            };
+            let mut delta = Delta::encode_phase(state, phase, revision, from, false, boundary)?;
             if !state.children.is_empty() {
                 delta.children = self.encode_children(state)?;
             }
@@ -1441,17 +1480,14 @@ impl Checkpoint for SqliteStore {
                 })
                 .await;
             match written {
-                Ok(Written::Done { applied, .. }) => {
-                    state.history.extend(applied);
-                    break Ok(());
-                }
+                Ok(Written::Done { applied, .. }) => break applied,
                 // The hint ran ahead of durable history; resend from the stored length.
                 Ok(Written::NeedHistoryFrom(stored)) if stored < from => from = stored,
                 Ok(Written::NeedHistoryFrom(_)) => {
-                    break Err(Error::storage("checkpoint history changed during commit"));
+                    return Err(Error::storage("checkpoint history changed during commit"));
                 }
                 Ok(Written::Reopen) => {
-                    settled = Some(std::mem::replace(&mut state.phase, Phase::Ready));
+                    reopened = true;
                 }
                 // A child's hint was wrong; resend every child whole.
                 Ok(Written::NeedChildren) if !retried_children => {
@@ -1459,31 +1495,30 @@ impl Checkpoint for SqliteStore {
                     self.hint_children(state, false);
                 }
                 Ok(Written::NeedChildren) => {
-                    break Err(Error::storage("checkpoint children changed during commit"));
+                    return Err(Error::storage("checkpoint children changed during commit"));
                 }
                 Err(error) => {
                     self.hint(state.id, None);
                     if !state.children.is_empty() {
                         self.hint_children(state, false);
                     }
-                    break Err(error);
+                    return Err(error);
                 }
             }
         };
-        if let Err(error) = result {
-            // A failed commit leaves the caller's state as it was.
-            if let Some(phase) = settled {
-                state.phase = phase;
-            }
-            return Err(error);
-        }
-        state.revision = revision;
-        let settled = state.is_terminal();
-        self.hint(state.id, (!settled).then_some(state.history.len()));
+        let settled = !reopened && state.is_terminal();
+        let history_len = state.history.len() + applied.len();
+        self.hint(state.id, (!settled).then_some(history_len));
         if !state.children.is_empty() {
             self.hint_children(state, true);
         }
-        Ok(())
+        Ok(if reopened {
+            crate::CommitOutcome::reopened(revision)
+        } else if !applied.is_empty() {
+            crate::CommitOutcome::steered(revision, applied)
+        } else {
+            crate::CommitOutcome::unchanged(revision)
+        })
     }
 }
 impl Drop for SqliteStore {
@@ -1557,10 +1592,7 @@ mod tests {
             results: vec![],
         });
         state.phase = Phase::Settled(Settlement::Completed(json!("done")));
-        assert!(matches!(
-            db.commit(&mut state).await,
-            Err(Error::Storage(_))
-        ));
+        assert!(matches!(db.commit(&state).await, Err(Error::Storage(_))));
         assert_eq!(state.revision, old_revision);
         let retained = db.status(id).await.unwrap();
         assert_eq!(retained.phase, Phase::Ready);
@@ -1579,7 +1611,8 @@ mod tests {
         })
         .await
         .unwrap();
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         assert!(db.status(id).await.unwrap().is_terminal());
         assert_eq!(db.history("c").await.unwrap().len(), 2);
         assert!(db.due(now_ms(), 10).await.unwrap().is_empty());
@@ -1610,11 +1643,13 @@ mod tests {
         state
             .history
             .extend([exchange(1), exchange(2), exchange(3)]);
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         // No hint: the whole run history is sent and only new entries are appended.
         db.hint(id, None);
         state.history.push(exchange(4));
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         assert_eq!(db.status(id).await.unwrap().history, state.history);
         assert_eq!(db.history("c").await.unwrap(), state.history);
         db.close().await.unwrap();
