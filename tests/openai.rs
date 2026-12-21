@@ -7,7 +7,7 @@ mod openai_http;
 mod openai_wire;
 use agent_rs::{
     Agent, Error, HistoryEntry, Limits, MemoryCheckpoint, Model, ModelConfig, ModelEvent,
-    ModelRequest, Phase, RetryPolicy, RunControl, Settlement, TokenUsage, Tool, ToolOutput,
+    ModelRequest, Phase, RetryPolicy, RunControl, RunId, Settlement, TokenUsage, Tool, ToolOutput,
     ToolSpec,
     openai::{OpenAiModel, OpenAiResponsesModel},
     typed_tool,
@@ -52,8 +52,7 @@ fn config() -> ModelConfig {
     ModelConfig::new("exact-test-model")
 }
 fn request() -> ModelRequest {
-    let mut request =
-        ModelRequest::new(uuid::Uuid::nil(), vec![HistoryEntry::Input(json!("hello"))]);
+    let mut request = ModelRequest::new(RunId::nil(), vec![HistoryEntry::Input(json!("hello"))]);
     request.instructions = "Return the number 42".into();
     request.config = Arc::new(config());
     request.output_schema =
@@ -425,7 +424,7 @@ async fn adapters_pre_cancel_without_connecting_and_drop_active_connections() {
         cancel.cancel();
         assert!(matches!(stream.next().await, Some(Err(Error::Interrupted))));
         drop(stream);
-        model.cleanup(uuid::Uuid::nil()).await.unwrap();
+        model.cleanup(RunId::nil()).await.unwrap();
         tokio::task::spawn_blocking(move || server.join().unwrap())
             .await
             .unwrap();

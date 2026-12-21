@@ -87,7 +87,75 @@ pub(crate) fn check_phase_depth(phase: &Phase) -> std::result::Result<(), &'stat
     Ok(())
 }
 /// Identifies a run: a random UUID assigned when the run is accepted.
-pub type RunId = Uuid;
+///
+/// Distinct from [`SteeringId`](crate::SteeringId) at the type level so run and steering IDs
+/// cannot be swapped by accident. Serializes transparently as a UUID string, preserving wire
+/// and database compatibility with earlier versions.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct RunId(Uuid);
+impl RunId {
+    /// Generates a new random v4 run ID.
+    pub fn new_v4() -> Self {
+        Self(Uuid::new_v4())
+    }
+    /// The all-zero nil run ID, useful in tests and synthetic fixtures.
+    pub const fn nil() -> Self {
+        Self(Uuid::nil())
+    }
+    /// Wraps an existing [`Uuid`] as a run ID.
+    pub const fn from_uuid(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+    /// Creates a deterministic run ID from a 128-bit integer, useful in tests.
+    pub const fn from_u128(value: u128) -> Self {
+        Self(Uuid::from_u128(value))
+    }
+    /// Returns the underlying [`Uuid`].
+    pub const fn as_uuid(&self) -> Uuid {
+        self.0
+    }
+    /// Unwraps the underlying [`Uuid`].
+    pub const fn into_uuid(self) -> Uuid {
+        self.0
+    }
+    /// Parses a run ID from a UUID string.
+    pub fn parse_str(input: &str) -> std::result::Result<Self, uuid::Error> {
+        Uuid::parse_str(input).map(Self)
+    }
+    /// Formats the underlying UUID as a 32-character lowercase hexadecimal string without hyphens.
+    pub fn simple(&self) -> uuid::fmt::Simple {
+        self.0.simple()
+    }
+}
+impl fmt::Display for RunId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::str::FromStr for RunId {
+    type Err = uuid::Error;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse_str(s)
+    }
+}
+impl From<Uuid> for RunId {
+    fn from(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+}
+impl From<RunId> for Uuid {
+    fn from(id: RunId) -> Self {
+        id.0
+    }
+}
+impl AsRef<Uuid> for RunId {
+    fn as_ref(&self) -> &Uuid {
+        &self.0
+    }
+}
 /// Bounds on one run, set with [`AgentBuilder::limits`](crate::AgentBuilder::limits). Start from
 /// [`Limits::default`] and change what differs:
 ///

@@ -574,7 +574,7 @@ async fn memory_yields_to_pinned_steering_under_a_tight_context_limit() {
     // The run's own history: its input, an instruction steered in before the first dispatch, an
     // older exchange, and the latest one.
     let steering = HistoryEntry::Steering {
-        id: RunId::from_u128(1),
+        id: SteeringId::from_u128(1),
         instruction: "Answer in French.".into(),
     };
     let (older, latest) = (exchange("older", 40), exchange("latest", 40));

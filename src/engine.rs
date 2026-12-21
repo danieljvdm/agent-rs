@@ -891,7 +891,7 @@ enum ConversationId {
 impl Default for ConversationId {
     fn default() -> Self {
         let mut id = [0; 36];
-        RunId::new_v4().hyphenated().encode_lower(&mut id);
+        RunId::new_v4().as_uuid().hyphenated().encode_lower(&mut id);
         Self::Generated(id)
     }
 }

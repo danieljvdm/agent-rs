@@ -1,5 +1,5 @@
 use crate::{Application, PageRequest, ResolveRequest, Submission};
-use agent_rs::{Error, Result};
+use agent_rs::{Error, Result, RunId};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
@@ -234,14 +234,14 @@ async fn inbox(
 
 async fn run(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    Path(id): Path<RunId>,
 ) -> std::result::Result<Response, ApiError> {
     Ok(Json(state.app.run(id).await?).into_response())
 }
 
 async fn resolve(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    Path(id): Path<RunId>,
     body: std::result::Result<Json<ResolveRequest>, JsonRejection>,
 ) -> std::result::Result<Response, ApiError> {
     let Json(body) = body?;
@@ -251,7 +251,7 @@ async fn resolve(
 
 async fn cancel(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    Path(id): Path<RunId>,
 ) -> std::result::Result<Response, ApiError> {
     state.app.cancel(id).await?;
     Ok(StatusCode::ACCEPTED.into_response())

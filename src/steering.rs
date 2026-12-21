@@ -8,7 +8,84 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 /// Identifies one accepted instruction: a random UUID assigned at acceptance.
-pub type SteeringId = uuid::Uuid;
+///
+/// Distinct from [`RunId`] at the type level so a steering receipt's ID cannot be passed where
+/// a run ID is expected:
+///
+/// ```compile_fail
+/// # use agent_rs::{Host, MemoryStore, SteeringReceipt};
+/// async fn wrong_id(host: &Host<MemoryStore>, receipt: SteeringReceipt) {
+///     let _ = host.cancel(receipt.id).await;
+/// }
+/// ```
+///
+/// Serializes transparently as a UUID string, preserving wire and database compatibility with
+/// earlier versions.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct SteeringId(uuid::Uuid);
+impl SteeringId {
+    /// Generates a new random v4 steering ID.
+    pub fn new_v4() -> Self {
+        Self(uuid::Uuid::new_v4())
+    }
+    /// The all-zero nil steering ID, useful in tests and synthetic fixtures.
+    pub const fn nil() -> Self {
+        Self(uuid::Uuid::nil())
+    }
+    /// Wraps an existing [`uuid::Uuid`] as a steering ID.
+    pub const fn from_uuid(uuid: uuid::Uuid) -> Self {
+        Self(uuid)
+    }
+    /// Creates a deterministic steering ID from a 128-bit integer, useful in tests.
+    pub const fn from_u128(value: u128) -> Self {
+        Self(uuid::Uuid::from_u128(value))
+    }
+    /// Returns the underlying [`uuid::Uuid`].
+    pub const fn as_uuid(&self) -> uuid::Uuid {
+        self.0
+    }
+    /// Unwraps the underlying [`uuid::Uuid`].
+    pub const fn into_uuid(self) -> uuid::Uuid {
+        self.0
+    }
+    /// Parses a steering ID from a UUID string.
+    pub fn parse_str(input: &str) -> std::result::Result<Self, uuid::Error> {
+        uuid::Uuid::parse_str(input).map(Self)
+    }
+    /// Formats the underlying UUID as a 32-character lowercase hexadecimal string without hyphens.
+    pub fn simple(&self) -> uuid::fmt::Simple {
+        self.0.simple()
+    }
+}
+impl std::fmt::Display for SteeringId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::str::FromStr for SteeringId {
+    type Err = uuid::Error;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse_str(s)
+    }
+}
+impl From<uuid::Uuid> for SteeringId {
+    fn from(uuid: uuid::Uuid) -> Self {
+        Self(uuid)
+    }
+}
+impl From<SteeringId> for uuid::Uuid {
+    fn from(id: SteeringId) -> Self {
+        id.0
+    }
+}
+impl AsRef<uuid::Uuid> for SteeringId {
+    fn as_ref(&self) -> &uuid::Uuid {
+        &self.0
+    }
+}
 
 /// The durable acknowledgement of one instruction, returned only after its acceptance commits.
 /// Retrying [`SteeringStore::steer`] with the same run, key and instruction returns an equal

@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn request_wraps_scalar_schema_and_preserves_tool_groups() {
         let request = ModelRequest {
-            run_id: uuid::Uuid::nil(),
+            run_id: crate::RunId::nil(),
             instructions: "Instructions".into(),
             config: Arc::default(),
             history: vec![
@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn steering_is_the_same_user_message_after_the_exchange_it_follows_in_both_apis() {
         let request = ModelRequest {
-            run_id: uuid::Uuid::nil(),
+            run_id: crate::RunId::nil(),
             instructions: "Instructions".into(),
             config: Arc::default(),
             history: vec![
@@ -888,7 +888,7 @@ mod tests {
                     results: vec![],
                 },
                 HistoryEntry::Steering {
-                    id: uuid::Uuid::nil(),
+                    id: crate::SteeringId::nil(),
                     instruction: "Use the revised request.".into(),
                 },
             ],
