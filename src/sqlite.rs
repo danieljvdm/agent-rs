@@ -32,16 +32,16 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     thread,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
 
 mod automation;
 #[cfg(feature = "memory")]
@@ -120,13 +120,61 @@ impl Drop for ProcessLock {
         let _ = self.0.unlock();
     }
 }
-struct Worker {
-    sender: Option<mpsc::Sender<Job>>,
-    thread: Option<thread::JoinHandle<()>>,
+struct QueuedJob {
+    job: Job,
+    _permit: OwnedSemaphorePermit,
+}
+struct JobQueue {
+    jobs: VecDeque<QueuedJob>,
+    closed: bool,
+}
+struct Queue {
+    slots: Arc<Semaphore>,
+    state: Mutex<JobQueue>,
+    wake: Condvar,
+}
+impl Queue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(capacity)),
+            state: Mutex::new(JobQueue {
+                jobs: VecDeque::with_capacity(capacity),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+    /// Rejects new callers immediately and lets the worker drain accepted jobs and exit,
+    /// independent of any caller future parked on a reply or waiting for queue capacity.
+    fn close(&self) {
+        self.slots.close();
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            self.wake.notify_all();
+        }
+    }
+    fn pop(&self) -> Option<QueuedJob> {
+        let mut state = self.state.lock().ok()?;
+        loop {
+            if let Some(item) = state.jobs.pop_front() {
+                return Some(item);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.wake.wait(state).ok()?;
+        }
+    }
+}
+enum CloseState {
+    Running(Option<thread::JoinHandle<()>>),
+    Joining(tokio::task::JoinHandle<std::result::Result<(), ()>>),
+    Closed(Option<String>),
 }
 /// Keep this store alive until all hosts using it have shut down. `close` joins its worker.
 pub struct SqliteStore {
-    worker: Mutex<Worker>,
+    queue: Arc<Queue>,
+    close_state: AsyncMutex<CloseState>,
     counters: Arc<Counters>,
     slot: HostSlot,
     /// Durable history length per run as of its last claim or commit through this store.
@@ -762,7 +810,8 @@ impl SqliteStore {
         let path: PathBuf = path.as_ref().to_owned();
         let counters = Arc::new(Counters::default());
         let worker_counters = counters.clone();
-        let (sender, mut receiver) = mpsc::channel::<Job>(64);
+        let queue = Arc::new(Queue::new(64));
+        let worker_queue = queue.clone();
         let (ready_tx, ready_rx) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("agent-rs-sqlite".into())
@@ -772,8 +821,8 @@ impl SqliteStore {
                         if ready_tx.send(Ok(())).is_err() {
                             return;
                         }
-                        while let Some(job) = receiver.blocking_recv() {
-                            job(&mut database);
+                        while let Some(item) = worker_queue.pop() {
+                            (item.job)(&mut database);
                         }
                     }
                     Err(error) => {
@@ -784,10 +833,8 @@ impl SqliteStore {
             .map_err(Error::storage)?;
         match ready_rx.await.map_err(Error::storage)? {
             Ok(()) => Ok(Self {
-                worker: Mutex::new(Worker {
-                    sender: Some(sender),
-                    thread: Some(thread),
-                }),
+                queue,
+                close_state: AsyncMutex::new(CloseState::Running(Some(thread))),
                 counters,
                 slot: HostSlot::default(),
                 history_hints: Mutex::new(HashMap::new()),
@@ -803,21 +850,32 @@ impl SqliteStore {
         &self,
         action: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let sender = self
-            .worker
-            .lock()
-            .map_err(|_| Error::storage("SQLite worker lock poisoned"))?
-            .sender
+        let permit = self
+            .queue
+            .slots
             .clone()
-            .ok_or_else(|| Error::storage("store is closed"))?;
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::storage("store is closed"))?;
         let (tx, rx) = oneshot::channel();
         let job: Job = Box::new(move |database| {
             let _ = tx.send(action(database));
         });
-        sender
-            .send(job)
-            .await
-            .map_err(|_| Error::storage("store is closed"))?;
+        {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .map_err(|_| Error::storage("SQLite worker lock poisoned"))?;
+            if state.closed {
+                return Err(Error::storage("store is closed"));
+            }
+            state.jobs.push_back(QueuedJob {
+                job,
+                _permit: permit,
+            });
+            self.queue.wake.notify_one();
+        }
         rx.await.map_err(Error::storage)?
     }
     /// Write transactions and rows committed since the store was opened.
@@ -828,22 +886,34 @@ impl SqliteStore {
         }
     }
     /// Stop accepting work, drain queued transactions, and release the process file lock.
+    ///
+    /// Cancel-safe and idempotent: if a pending `close` future is dropped, awaiting `close`
+    /// again joins the same worker thread, and concurrent callers wait for the same completion
+    /// and receive the same outcome.
     pub async fn close(&self) -> Result<()> {
-        let thread = {
-            let mut worker = self
-                .worker
-                .lock()
-                .map_err(|_| Error::storage("SQLite worker lock poisoned"))?;
-            worker.sender.take();
-            worker.thread.take()
-        };
-        if let Some(thread) = thread {
-            tokio::task::spawn_blocking(move || thread.join())
-                .await
-                .map_err(Error::storage)?
-                .map_err(|_| Error::storage("SQLite worker panicked"))?;
+        self.queue.close();
+        let mut state = self.close_state.lock().await;
+        if let CloseState::Running(thread) = &mut *state {
+            if let Some(thread) = thread.take() {
+                let join = tokio::task::spawn_blocking(move || thread.join().map_err(|_| ()));
+                *state = CloseState::Joining(join);
+            } else {
+                *state = CloseState::Closed(None);
+            }
         }
-        Ok(())
+        if let CloseState::Joining(join) = &mut *state {
+            let failure = match join.await {
+                Ok(Ok(())) => None,
+                Ok(Err(())) => Some("SQLite worker panicked".to_owned()),
+                Err(error) => Some(format!("SQLite close task failed: {error}")),
+            };
+            *state = CloseState::Closed(failure);
+        }
+        match &*state {
+            CloseState::Closed(Some(error)) => Err(Error::storage(error.clone())),
+            CloseState::Closed(None) => Ok(()),
+            CloseState::Running(_) | CloseState::Joining(_) => unreachable!("joined above"),
+        }
     }
     fn hint(&self, id: RunId, length: Option<usize>) {
         if let Ok(mut hints) = self.history_hints.lock() {
@@ -1193,11 +1263,11 @@ impl Checkpoint for SqliteStore {
 }
 impl Drop for SqliteStore {
     fn drop(&mut self) {
-        if let Ok(worker) = self.worker.get_mut() {
-            worker.sender.take();
-            if let Some(thread) = worker.thread.take() {
-                let _ = thread.join();
-            }
+        self.queue.close();
+        if let CloseState::Running(thread) = self.close_state.get_mut()
+            && let Some(thread) = thread.take()
+        {
+            let _ = thread.join();
         }
     }
 }

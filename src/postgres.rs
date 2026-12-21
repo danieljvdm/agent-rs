@@ -57,6 +57,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 use tokio_postgres::{Client, Row, Socket, Statement, tls::MakeTlsConnect, types::ToSql};
 pub use tokio_postgres::{Config, NoTls};
 
@@ -196,11 +197,24 @@ type Job = Box<dyn FnOnce(Arc<Database>) -> BoxFuture<'static, ()> + Send>;
 type Failure = Arc<Mutex<Option<Arc<Error>>>>;
 
 /// Aborts the connection driver if its owner is dropped: on a cancelled `connect`, a failed
-/// initialization, or runtime shutdown.
-struct ConnectionTask(JoinHandle<std::result::Result<(), tokio_postgres::Error>>);
+/// initialization, or runtime shutdown. Holds `None` once the handle has already completed.
+struct ConnectionTask(Option<JoinHandle<std::result::Result<(), tokio_postgres::Error>>>);
+impl ConnectionTask {
+    fn new(handle: JoinHandle<std::result::Result<(), tokio_postgres::Error>>) -> Self {
+        Self(Some(handle))
+    }
+    async fn abort_and_join(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
 impl Drop for ConnectionTask {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
     }
 }
 
@@ -213,6 +227,7 @@ impl Drop for ConnectionTask {
 /// [`close`](Self::close).
 pub struct PostgresStore {
     sender: Mutex<Option<mpsc::Sender<Job>>>,
+    closing: CancellationToken,
     worker: AsyncMutex<Option<JoinHandle<()>>>,
     /// Why the session ended, once it has failed.
     failure: Failure,
@@ -1193,43 +1208,60 @@ fn decoded<T: serde::de::DeserializeOwned>(rows: Vec<Row>) -> Result<Vec<T>> {
     rows.iter().map(|row| decode(get(row, 0)?)).collect()
 }
 
+enum WorkerStop {
+    Drained,
+    ConnectionEnded(Error),
+    JobTimedOut(Error),
+}
+
 /// Drive the session: run queued jobs one at a time until the store closes, the session ends,
 /// or a job outlives its deadline. Never reconnects.
 async fn work(
     database: Database,
     mut connection: ConnectionTask,
     mut receiver: mpsc::Receiver<Job>,
+    closing: CancellationToken,
     deadline: Duration,
     failure: Failure,
 ) {
     let database = Arc::new(database);
-    let stopped: Result<()> = loop {
+    let mut closing_signalled = false;
+    let stopped: WorkerStop = loop {
+        let handle = connection.0.as_mut().expect("connection task active");
         tokio::select! {
             biased;
-            ended = &mut connection.0 => {
+            ended = handle => {
+                // Handle already yielded its output; never poll or abort it again.
+                connection.0 = None;
                 let cause = match ended {
                     Ok(Err(error)) => Error::storage(error),
                     Err(error) => Error::storage(error),
                     Ok(Ok(())) => Error::storage("connection closed"),
                 };
-                break Err(Error::Storage(ErrorDetail::caused_by(
+                break WorkerStop::ConnectionEnded(Error::Storage(ErrorDetail::caused_by(
                     "PostgreSQL ownership session ended", cause,
                 )));
+            }
+            _ = closing.cancelled(), if !closing_signalled => {
+                closing_signalled = true;
+                // Stop accepting new jobs (failing any blocked senders) while draining accepted
+                // work already in the channel.
+                receiver.close();
             }
             job = receiver.recv() => match job {
                 Some(job) => {
                     if timeout(deadline, job(database.clone())).await.is_err() {
-                        break Err(Error::storage(
+                        break WorkerStop::JobTimedOut(Error::storage(
                             "PostgreSQL operation timed out; the store gave up its session",
                         ));
                     }
                 }
-                None => break Ok(()),
+                None => break WorkerStop::Drained,
             }
         }
     };
     let closed = match stopped {
-        Ok(()) => {
+        WorkerStop::Drained => {
             // Drained in order: no job can follow, so release ownership before disconnecting
             // and a successor can take it at once. Dropping the client ends the session.
             let unlocked = timeout(
@@ -1241,7 +1273,10 @@ async fn work(
             )
             .await;
             drop(database);
-            let ended = timeout(deadline, &mut connection.0).await;
+            let ended = match connection.0.take() {
+                Some(handle) => timeout(deadline, handle).await,
+                None => Ok(Ok(Ok(()))),
+            };
             match (unlocked, ended) {
                 (Ok(Ok(_)), Ok(Ok(Ok(())))) => Ok(()),
                 (Err(_), _) | (_, Err(_)) => Err(Error::storage("PostgreSQL close timed out")),
@@ -1250,13 +1285,12 @@ async fn work(
                 (_, Ok(Err(error))) => Err(Error::storage(error)),
             }
         }
-        Err(error) => {
+        WorkerStop::ConnectionEnded(error) | WorkerStop::JobTimedOut(error) => {
             // Record the cause before queued callers see their jobs dropped.
             *failure.lock().expect("PostgreSQL failure lock") = Some(Arc::new(error));
             drop(receiver);
             drop(database);
-            connection.0.abort();
-            let _ = (&mut connection.0).await;
+            connection.abort_and_join().await;
             return;
         }
     };
@@ -1300,7 +1334,7 @@ impl PostgresStore {
             .await
             .map_err(|_| Error::storage("PostgreSQL connection timed out"))?
             .map_err(Error::storage)?;
-        let mut connection = ConnectionTask(tokio::spawn(connection));
+        let mut connection = ConnectionTask::new(tokio::spawn(connection));
         let counters = Arc::new(Counters::default());
         let opened = timeout(deadline, Database::open(client, schema, counters.clone()))
             .await
@@ -1310,22 +1344,24 @@ impl PostgresStore {
             Ok(database) => database,
             Err(error) => {
                 // The client is gone; end the session before reporting.
-                connection.0.abort();
-                let _ = (&mut connection.0).await;
+                connection.abort_and_join().await;
                 return Err(error);
             }
         };
         let (sender, receiver) = mpsc::channel(QUEUE);
+        let closing = CancellationToken::new();
         let failure = Failure::default();
         let worker = crate::telemetry::spawn(work(
             database,
             connection,
             receiver,
+            closing.clone(),
             deadline,
             failure.clone(),
         ));
         Ok(Self {
             sender: Mutex::new(Some(sender)),
+            closing,
             worker: AsyncMutex::new(Some(worker)),
             failure,
             counters,
@@ -1351,6 +1387,7 @@ impl PostgresStore {
             .lock()
             .map_err(|_| Error::storage("PostgreSQL sender lock poisoned"))?
             .take();
+        self.closing.cancel();
         let mut worker = self.worker.lock().await;
         if let Some(handle) = worker.as_mut() {
             // Kept in the mutex until it finishes, so a cancelled close leaves a later close
@@ -1394,8 +1431,11 @@ impl PostgresStore {
             })
         });
         // The job runs even if this caller stops waiting: dropping a future never rolls back
-        // or skips work the store has queued.
-        sender.send(job).await.map_err(|_| self.unavailable())?;
+        // or skips work the store has queued. Drop the sender immediately after enqueue so a
+        // parked waiter never holds the queue open during `close`.
+        let sent = sender.send(job).await;
+        drop(sender);
+        sent.map_err(|_| self.unavailable())?;
         rx.await.map_err(|_| self.unavailable())?
     }
     fn hint(&self, id: RunId, length: Option<usize>) {
@@ -1684,6 +1724,7 @@ impl Drop for PostgresStore {
         if let Ok(sender) = self.sender.get_mut() {
             sender.take();
         }
+        self.closing.cancel();
     }
 }
 

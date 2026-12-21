@@ -348,6 +348,12 @@ impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
     /// }
     /// # Ok(()) }
     /// ```
+    /// Runs an input on `conversation` and returns the final output.
+    ///
+    /// Dropping the returned future signals the in-flight attempt's cancellation token and
+    /// publishes committed entries to `conversation.history`, but cannot await asynchronous
+    /// cleanup. To stop a run with bounded cleanup, pass a [`RunControl`] to [`drive`](Self::drive)
+    /// or [`resume`](Self::resume), signal `cancel` or `shutdown`, and await completion.
     pub async fn run(&self, conversation: &mut Conversation, input: impl Into<I>) -> Result<O> {
         conversation.check_owns_last_run()?;
         if conversation
@@ -359,45 +365,71 @@ impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
         }
         let input = into_json(input.into())?;
         let state = self.new_run(conversation.id(), input, &conversation.history, None)?;
+        conversation.published = Some((state.id, 0));
         conversation.last_run = Some(state);
-        self.resume_from(conversation, RunControl::default(), 0)
-            .await
+        self.resume_from(conversation, RunControl::default()).await
     }
     /// Resume a retained in-memory run after resolving its wait through `last_run`. Ends as
     /// [`run`](Self::run) does.
     pub async fn resume(&self, conversation: &mut Conversation, control: RunControl) -> Result<O> {
-        let old_len = conversation
-            .last_run
-            .as_ref()
-            .ok_or(Error::NotFound)?
-            .history
-            .len();
-        self.resume_from(conversation, control, old_len).await
+        self.resume_from(conversation, control).await
     }
     async fn resume_from(
         &self,
         conversation: &mut Conversation,
         control: RunControl,
-        old_len: usize,
     ) -> Result<O> {
         conversation.check_owns_last_run()?;
-        let state = conversation.last_run.as_mut().ok_or(Error::NotFound)?;
-        let result = self.drive(state, &MemoryCheckpoint, control).await;
-        conversation
-            .history
-            .extend(state.history[old_len..].iter().cloned());
-        result?;
-        match &state.phase {
-            Phase::Settled(Settlement::Completed(value)) => {
-                O::deserialize(value).map_err(Error::model_output)
-            }
-            Phase::Settled(Settlement::Stopped(reason)) => Err(Error::Stopped(reason.clone())),
-            Phase::Settled(Settlement::Failed(reason)) => {
-                Err(Error::Failed(ErrorDetail::message(reason.clone())))
-            }
-            Phase::Settled(Settlement::Cancelled) => Err(Error::Cancelled),
-            Phase::Ready | Phase::ModelInFlight | Phase::Tools => Err(Error::Waiting),
+        let state = conversation.last_run.take().ok_or(Error::NotFound)?;
+        let published = match conversation.published {
+            Some((id, len)) if id == state.id => len.min(state.history.len()),
+            _ => state.history.len(),
+        };
+        struct Restore<'a> {
+            conversation: &'a mut Conversation,
+            state: Option<RunState>,
+            published: usize,
         }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(state) = self.state.take() {
+                    let from = self.published.min(state.history.len());
+                    self.conversation
+                        .history
+                        .extend(state.history[from..].iter().cloned());
+                    self.conversation.published = Some((state.id, state.history.len()));
+                    self.conversation.last_run = Some(state);
+                }
+            }
+        }
+        let mut restore = Restore {
+            conversation,
+            state: Some(state),
+            published,
+        };
+        let result = self
+            .drive(
+                restore.state.as_mut().expect("state held for drive"),
+                &MemoryCheckpoint,
+                control,
+            )
+            .await;
+        let outcome = match result {
+            Err(error) => Err(error),
+            Ok(()) => match &restore.state.as_ref().expect("state held").phase {
+                Phase::Settled(Settlement::Completed(value)) => {
+                    O::deserialize(value).map_err(Error::model_output)
+                }
+                Phase::Settled(Settlement::Stopped(reason)) => Err(Error::Stopped(reason.clone())),
+                Phase::Settled(Settlement::Failed(reason)) => {
+                    Err(Error::Failed(ErrorDetail::message(reason.clone())))
+                }
+                Phase::Settled(Settlement::Cancelled) => Err(Error::Cancelled),
+                Phase::Ready | Phase::ModelInFlight | Phase::Tools => Err(Error::Waiting),
+            },
+        };
+        drop(restore);
+        outcome
     }
 }
 impl Definition {
@@ -788,6 +820,8 @@ pub struct Conversation {
     /// `resume` fail with [`Error::Input`] if it belongs to another conversation ID.
     pub last_run: Option<RunState>,
     id: ConversationId,
+    /// Last run ID and number of its history entries already appended to `history`.
+    published: Option<(RunId, usize)>,
 }
 impl Conversation {
     /// An empty conversation named `id`, which must be 1..=1024 bytes for a run to start.
@@ -796,6 +830,7 @@ impl Conversation {
             history: Vec::new(),
             last_run: None,
             id: ConversationId::Named(id.into()),
+            published: None,
         }
     }
     /// A conversation with a fresh, unique ID that continues from `history`, with no run in
@@ -805,6 +840,7 @@ impl Conversation {
             history,
             last_run: None,
             id: ConversationId::default(),
+            published: None,
         }
     }
     /// The conversation ID every run of it records. It never changes.
@@ -1132,6 +1168,7 @@ impl Definition {
             commit(checkpoint, state, control).await?;
             let started = Instant::now();
             let operation_cancel = CancellationToken::new();
+            let _cancel_guard = operation_cancel.clone().drop_guard();
             let outcome = {
                 let future = async {
                     let window = self.context_window.as_ref();
@@ -1755,8 +1792,10 @@ impl Definition {
         in_flight: &mut FuturesUnordered<F>,
     ) -> Vec<Admitted> {
         let mut admitted = Vec::new();
-        let slots =
-            state.limits.max_parallel_tools + self.subagents.as_ref().map_or(0, |s| s.max_parallel);
+        let slots = state
+            .limits
+            .max_parallel_tools
+            .saturating_add(self.subagents.as_ref().map_or(0, |s| s.max_parallel));
         while window.open && !window.sequential && window.running + admitted.len() < slots {
             let Some(index) =
                 (window.next..state.operations.len()).find(|&i| window.startable(state, i))
@@ -1879,7 +1918,7 @@ impl Definition {
             return Admission::Stop;
         }
         if let Some(subagent) = delegation {
-            return subagent::admit(state, window, index, subagent, deadline);
+            return subagent::admit(self, state, window, index, subagent, admitted, deadline);
         }
         let Work::Tool(tool) = work else {
             unreachable!("a delegation was admitted above")
@@ -1888,6 +1927,9 @@ impl Definition {
         let Some(deadline) = window.cover(state) else {
             return Admission::Full;
         };
+        if state.usage.tool_calls >= state.limits.max_tool_calls {
+            return Admission::Full;
+        }
         let op = &mut state.operations[index];
         let previous = std::mem::replace(&mut op.status, OperationStatus::Dispatched);
         state.usage.tool_calls += 1;
@@ -2408,6 +2450,7 @@ async fn execute(work: ToolExecution<'_>, mut trace: impl ExecutionTrace) -> Fin
         control,
         cleanup_ms,
     } = work;
+    let _cancel_guard = context.cancel.clone().drop_guard();
     let outcome = run_work(tool.execute(arguments, context.clone()), deadline, control).await;
     trace.finished(&outcome, tool.spec());
     context.cancel.cancel();

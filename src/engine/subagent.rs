@@ -249,6 +249,59 @@ pub(super) fn recover_children(definition: &Definition, state: &mut RunState) ->
     Ok(recovered)
 }
 
+/// Unavoidable ordinary tool dispatches after `index` in the current batch that have not yet
+/// been charged to `state.usage.tool_calls`. Delegations are excluded because one that does not
+/// fit can be answered with an allocation-refusal error result without spending a tool call.
+fn reserved_sibling_tools(definition: &Definition, state: &RunState, index: usize) -> u32 {
+    let count = state
+        .operations
+        .iter()
+        .skip(index + 1)
+        .filter(|op| {
+            matches!(
+                op.status,
+                OperationStatus::Pending | OperationStatus::Dispatched
+            ) && matches!(definition.work(&op.call.name), Some(Work::Tool(_)))
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// Checks whether a delegation at `index` fits in the remaining budget beside unavoidable
+/// sibling tool dispatches, or waits/skips if not.
+fn check_allocation(
+    definition: &Definition,
+    state: &mut RunState,
+    window: &mut Window,
+    index: usize,
+    subagent: &Subagent,
+    admitted: &[Admitted],
+) -> std::result::Result<(), Admission> {
+    let reserved_tools = reserved_sibling_tools(definition, state, index);
+    let Some(reason) = children::exceeds(state, subagent.agent.limits(), reserved_tools) else {
+        return Ok(());
+    };
+    if window.running + admitted.len() > 0 {
+        // A sibling may still return budget; try again when it finishes.
+        return Err(Admission::Wait);
+    }
+    // The model reads this, and repeating the call cannot succeed.
+    let op = &state.operations[index];
+    let message = format!(
+        "child allocation does not fit the remaining budget: {reason}. `{}` cannot run again in \
+         this run. Do not call it again: answer from the results already returned, or say what \
+         could not be completed.",
+        subagent.spec.name
+    );
+    state.operations[index].status = OperationStatus::Complete(ToolResult {
+        call_id: op.call.id.clone(),
+        value: error_value(&message, state.limits.max_tool_output_bytes),
+        is_error: true,
+    });
+    window.unsaved = true;
+    Err(Admission::Skip)
+}
+
 /// Decides what a delegation at `index` does before it is authorized: an admitted child resumes,
 /// a delegation without a free child slot waits, and one whose allocation does not fit is
 /// answered with an error result once no sibling can return budget. `Ok` admits it.
@@ -282,47 +335,34 @@ pub(super) fn prepare(
             deadline: Instant::now(),
         }));
     }
-    let Some(reason) = children::exceeds(state, subagent.agent.limits()) else {
-        return Ok(());
-    };
-    if window.running + admitted.len() > 0 {
-        // A sibling may still return budget; try again when it finishes.
-        return Err(Admission::Wait);
-    }
-    // The model reads this, and repeating the call cannot succeed.
-    let message = format!(
-        "child allocation does not fit the remaining budget: {reason}. `{}` cannot run again in \
-         this run. Do not call it again: answer from the results already returned, or say what \
-         could not be completed.",
-        subagent.spec.name
-    );
-    state.operations[index].status = OperationStatus::Complete(ToolResult {
-        call_id: op.call.id.clone(),
-        value: error_value(&message, state.limits.max_tool_output_bytes),
-        is_error: true,
-    });
-    window.unsaved = true;
-    Err(Admission::Skip)
+    check_allocation(definition, state, window, index, subagent, admitted)
 }
 /// Admits an authorized delegation: its child run, the parent's dependency on it and its
 /// allocation, in memory. The window commits them together before the child starts.
 pub(super) fn admit(
+    definition: &Definition,
     state: &mut RunState,
     window: &mut Window,
     index: usize,
     subagent: &Subagent,
+    admitted: &[Admitted],
     deadline: Instant,
 ) -> Admission {
+    // Re-check after authorization: a sibling child settling during authorization may have
+    // changed remaining budget (for example, by reporting overshoot tokens).
+    if let Err(admission) = check_allocation(definition, state, window, index, subagent, admitted) {
+        return admission;
+    }
     let op = &state.operations[index];
     let call_id = op.call.id.clone();
     let conversation = format!("child:{}:{}", state.id, call_id);
-    let admitted = subagent.agent.new_run(
+    let created = subagent.agent.new_run(
         conversation,
         op.call.arguments.clone(),
         &[],
         state.expires_at_ms,
     );
-    let mut child = match admitted {
+    let mut child = match created {
         Ok(child) => child,
         Err(error) => {
             window.failure = Some(error);
@@ -339,6 +379,10 @@ pub(super) fn admit(
         OperationStatus::Child { run_id: child.id },
     );
     state.usage.tool_calls += 1;
+    debug_assert!(
+        state.usage.tool_calls <= state.limits.max_tool_calls,
+        "delegation exceeded parent tool call limit"
+    );
     state.children.push(AttachedChild {
         call_id,
         state: Box::new(child),
@@ -415,6 +459,8 @@ pub(super) struct ChildWindow {
     pub(super) cancel: CancellationToken,
     /// Stops children, unsettled, at shutdown or when the parent's commit fails.
     pub(super) shutdown: CancellationToken,
+    /// Signals child shutdown if the parent window future is dropped mid-execution.
+    _shutdown_guard: tokio_util::sync::DropGuard,
     pub(super) running: usize,
     /// Time spent waiting while only children ran, which the parent's window does not charge.
     pub(super) idle: Duration,
@@ -422,11 +468,14 @@ pub(super) struct ChildWindow {
 impl ChildWindow {
     fn new(control: &RunControl) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
+        let shutdown = control.shutdown.child_token();
+        let _shutdown_guard = shutdown.clone().drop_guard();
         Self {
             sender,
             receiver,
             cancel: control.cancel.child_token(),
-            shutdown: control.shutdown.child_token(),
+            shutdown,
+            _shutdown_guard,
             running: 0,
             idle: Duration::ZERO,
         }

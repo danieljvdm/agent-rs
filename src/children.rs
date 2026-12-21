@@ -152,13 +152,21 @@ fn subtract(total: &mut Usage, usage: &Usage) {
     total.active_ms = total.active_ms.saturating_sub(usage.active_ms);
 }
 
-/// The first parent limit a child's allocation does not fit in what remains, if any.
-pub(crate) fn exceeds(parent: &RunState, limits: &Limits) -> Option<StopReason> {
+/// The first parent limit a delegation's own call, its child's allocation, and `reserved_tools`
+/// unavoidable sibling dispatches in the current batch do not fit in what remains, if any.
+pub(crate) fn exceeds(
+    parent: &RunState,
+    limits: &Limits,
+    reserved_tools: u32,
+) -> Option<StopReason> {
     let (budget, used) = (&parent.limits, &parent.usage);
     let tokens = used.input_tokens.saturating_add(used.output_tokens);
+    let needed_tools = 1_u32
+        .saturating_add(limits.max_tool_calls)
+        .saturating_add(reserved_tools);
     if limits.max_model_calls > budget.max_model_calls.saturating_sub(used.model_calls) {
         Some(StopReason::ModelCalls)
-    } else if limits.max_tool_calls > budget.max_tool_calls.saturating_sub(used.tool_calls) {
+    } else if needed_tools > budget.max_tool_calls.saturating_sub(used.tool_calls) {
         Some(StopReason::ToolCalls)
     } else if limits.max_tokens > budget.max_tokens.saturating_sub(tokens) {
         Some(StopReason::Tokens)

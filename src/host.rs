@@ -76,6 +76,35 @@ impl<S: DurableStore + ?Sized> Checkpoint for StoreCheckpoint<'_, S> {
     }
 }
 
+enum ShutdownError {
+    Stopped(Arc<Error>),
+    TaskFailed(Arc<tokio::task::JoinError>),
+}
+enum HostTask {
+    Running(JoinHandle<std::result::Result<(), Arc<Error>>>),
+    Finished(std::result::Result<(), ShutdownError>),
+}
+
+/// Ensures an unwinding scheduler panic immediately marks the host unhealthy instead of leaving
+/// `health()` and `submit()` reporting healthy until `shutdown()` joins the task.
+struct ExitGuard {
+    completed: bool,
+    fatal_error: Arc<Mutex<Option<Arc<Error>>>>,
+    shutdown: CancellationToken,
+}
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut slot = self
+                .fatal_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.get_or_insert_with(|| Arc::new(Error::storage("host scheduler task failed")));
+            self.shutdown.cancel();
+        }
+    }
+}
+
 /// The resident host for one store. With a concrete `S`, store-specific extensions can add
 /// host methods through `impl<S: DurableStore + Extension> Host<S>`, and `host.store()`
 /// reaches the store's own API. `Host<dyn DurableStore>` selects storage at run time.
@@ -87,7 +116,7 @@ pub struct Host<S: DurableStore + ?Sized> {
     running: Arc<Mutex<HashMap<RunId, CancellationToken>>>,
     /// Why the scheduler stopped, shared by `health` and `shutdown`.
     fatal_error: Arc<Mutex<Option<Arc<Error>>>>,
-    task: Option<JoinHandle<std::result::Result<(), Arc<Error>>>>,
+    task: HostTask,
 }
 /// The scheduler stopped because of `cause`.
 fn host_stopped(cause: Arc<Error>) -> Error {
@@ -95,12 +124,16 @@ fn host_stopped(cause: Arc<Error>) -> Error {
 }
 impl<S: DurableStore + ?Sized + 'static> Host<S> {
     /// Host one agent, of any input and output types.
+    ///
+    /// Requires a Tokio runtime with timers enabled (`enable_time`).
     pub fn start<I, O>(store: Arc<S>, agent: Agent<I, O>, options: HostOptions) -> Result<Self> {
         Self::start_agents(store, [agent.erased()], options)
     }
     /// Host several agents over one store, erased with [`Agent::erased`] when their types
     /// differ. Each claimed run executes with the agent whose ID it recorded at acceptance; a run whose agent is not registered here keeps a visible
     /// `Incompatible` error until a host with that agent retries it.
+    ///
+    /// Requires a Tokio runtime with timers enabled (`enable_time`).
     pub fn start_agents(
         store: Arc<S>,
         agents: impl IntoIterator<Item = Agent>,
@@ -138,13 +171,22 @@ impl<S: DurableStore + ?Sized + 'static> Host<S> {
             let fatal_error = fatal_error.clone();
             crate::telemetry::spawn(async move {
                 let _lease = lease;
-                schedule(store, agents, options, shutdown, notify, running)
+                let mut guard = ExitGuard {
+                    completed: false,
+                    fatal_error: fatal_error.clone(),
+                    shutdown: shutdown.clone(),
+                };
+                let result = schedule(store, agents, options, shutdown, notify, running)
                     .await
                     .map_err(|error| {
                         let error = Arc::new(error);
-                        *fatal_error.lock().expect("host status lock") = Some(error.clone());
+                        *fatal_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.clone());
                         error
-                    })
+                    });
+                guard.completed = true;
+                result
             })
         };
         Ok(Self {
@@ -154,7 +196,7 @@ impl<S: DurableStore + ?Sized + 'static> Host<S> {
             notify,
             running,
             fatal_error,
-            task: Some(task),
+            task: HostTask::Running(task),
         })
     }
     /// The store the host runs over, for its own API and for reading runs and history.
@@ -164,11 +206,23 @@ impl<S: DurableStore + ?Sized + 'static> Host<S> {
     /// Fails with [`Error::Storage`] "host stopped", caused by the error that stopped the
     /// scheduler, or with [`Error::Interrupted`] once the host is shutting down.
     pub fn health(&self) -> Result<()> {
-        if let Some(error) = self.fatal_error.lock().expect("host status lock").as_ref() {
+        if let Some(error) = self
+            .fatal_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
             return Err(host_stopped(error.clone()));
         }
         if self.shutdown.is_cancelled() {
             return Err(Error::Interrupted);
+        }
+        if let HostTask::Running(handle) = &self.task
+            && handle.is_finished()
+        {
+            return Err(host_stopped(Arc::new(Error::storage(
+                "host scheduler stopped unexpectedly",
+            ))));
         }
         Ok(())
     }
@@ -281,15 +335,29 @@ impl<S: DurableStore + ?Sized + 'static> Host<S> {
     }
     /// Stop admission and ask active operations to clean up. Accepted work is retained,
     /// and all owned execution tasks are joined before returning. This is not cancellation.
+    /// Cancel-safe and idempotent: if a pending `shutdown` future is dropped, awaiting
+    /// `shutdown` again joins the same scheduler task and reports the same outcome.
     /// Fails as [`health`](Self::health) does if an error had stopped the scheduler.
     pub async fn shutdown(&mut self) -> Result<()> {
         self.shutdown.cancel();
-        if let Some(task) = self.task.take() {
-            task.await
-                .map_err(|error| Error::Storage(ErrorDetail::caused_by("host task failed", error)))?
-                .map_err(host_stopped)?;
+        if let HostTask::Running(handle) = &mut self.task {
+            let outcome = match handle.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(ShutdownError::Stopped(error)),
+                Err(error) => Err(ShutdownError::TaskFailed(Arc::new(error))),
+            };
+            self.task = HostTask::Finished(outcome);
         }
-        Ok(())
+        match &self.task {
+            HostTask::Finished(Ok(())) => Ok(()),
+            HostTask::Finished(Err(ShutdownError::Stopped(error))) => {
+                Err(host_stopped(error.clone()))
+            }
+            HostTask::Finished(Err(ShutdownError::TaskFailed(error))) => Err(Error::Storage(
+                ErrorDetail::caused_by("host task failed", error.clone()),
+            )),
+            HostTask::Running(_) => unreachable!("joined above"),
+        }
     }
 }
 impl<S: DurableStore + ?Sized> Drop for Host<S> {
@@ -418,8 +486,10 @@ async fn schedule<S: DurableStore + ?Sized + 'static>(
                 if let Err(error) = result
                     && error.needs_retry()
                     && let Some(position) = position
+                    && let Err(record_error) =
+                        store.record_error(id, position, error.to_string()).await
                 {
-                    let _ = store.record_error(id, position, error.to_string()).await;
+                    scheduler_error.get_or_insert(record_error);
                 }
             }
             Err(error) => {
