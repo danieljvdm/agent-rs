@@ -170,6 +170,115 @@ pub(crate) fn verify_persisted_envelope<T: serde::de::DeserializeOwned>(
         .map_err(|_| Error::input("JSON value exceeds maximum nesting depth"))
 }
 
+/// Encodes `value` as JSON and, when `depth` requires envelope verification (113..=128 levels),
+/// verifies that the serialized text decodes back into `T` within `serde_json`'s recursion limit.
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) fn encode_checked<T: serde::de::DeserializeOwned>(
+    value: &impl Serialize,
+    depth: PersistedDepth,
+) -> Result<String> {
+    let encoded = serde_json::to_string(value).map_err(Error::storage)?;
+    if depth.needs_verify() {
+        verify_persisted_envelope::<T>(&encoded)?;
+    }
+    Ok(encoded)
+}
+
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) fn encode_checked_value(value: &Value) -> Result<String> {
+    encode_checked::<Value>(value, classify_value_depth(value)?)
+}
+
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) fn encode_checked_entry(entry: &HistoryEntry) -> Result<String> {
+    encode_checked::<HistoryEntry>(entry, classify_entry_depth(entry)?)
+}
+
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) fn encode_checked_operation(op: &Operation) -> Result<String> {
+    encode_checked::<Operation>(op, classify_operation_depth(op)?)
+}
+
+/// Points every local `$ref` in schema positions of `schema` at `prefix`, removing root `$schema`
+/// (and root `$id` when `strip_root_id` is set) while leaving property names, data keywords
+/// (`const`, `enum`, `default`, `examples`), and nested `$id` resource roots untouched.
+#[cfg(any(feature = "openai", feature = "mcp"))]
+pub(crate) fn rebase_schema(schema: &mut Value, prefix: &str, strip_root_id: bool) {
+    fn walk(schema: &mut Value, prefix: &str, root: bool, strip_root_id: bool) {
+        let Some(fields) = schema.as_object_mut() else {
+            return;
+        };
+        if root {
+            fields.remove("$schema");
+            if strip_root_id {
+                fields.remove("$id");
+            }
+        } else if fields.contains_key("$id") {
+            // A nested `$id` introduces a new resource root; its local refs are relative to it.
+            return;
+        }
+        if let Some(Value::String(reference)) = fields.get_mut("$ref")
+            && (reference == "#" || reference.starts_with("#/"))
+        {
+            reference.insert_str(1, prefix);
+        }
+        for key in [
+            "not",
+            "if",
+            "then",
+            "else",
+            "additionalProperties",
+            "additionalItems",
+            "contains",
+            "propertyNames",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contentSchema",
+        ] {
+            if let Some(child) = fields.get_mut(key) {
+                walk(child, prefix, false, strip_root_id);
+            }
+        }
+        if let Some(items) = fields.get_mut("items") {
+            match items {
+                Value::Object(_) => walk(items, prefix, false, strip_root_id),
+                Value::Array(list) => list
+                    .iter_mut()
+                    .for_each(|child| walk(child, prefix, false, strip_root_id)),
+                _ => {}
+            }
+        }
+        for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+            if let Some(Value::Array(list)) = fields.get_mut(key) {
+                for child in list {
+                    walk(child, prefix, false, strip_root_id);
+                }
+            }
+        }
+        for key in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+        ] {
+            if let Some(Value::Object(map)) = fields.get_mut(key) {
+                for child in map.values_mut() {
+                    walk(child, prefix, false, strip_root_id);
+                }
+            }
+        }
+        if let Some(Value::Object(map)) = fields.get_mut("dependencies") {
+            for child in map.values_mut() {
+                if child.is_object() {
+                    walk(child, prefix, false, strip_root_id);
+                }
+            }
+        }
+    }
+    walk(schema, prefix, true, strip_root_id);
+}
+
 /// Validates retained `prior_context`: uses the zero-allocation 112-level fast path for normal
 /// data, rejects > 128 levels immediately without serializing, and for rare 113..=128 legacy
 /// entries verifies that the actual `Vec<HistoryEntry>` envelope deserializes cleanly under

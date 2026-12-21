@@ -724,6 +724,8 @@ async fn several_agents_share_one_store(fixture: &impl Fixture) {
 struct BlockingTool {
     spec: ToolSpec,
     started: Notify,
+    cleanup_started: Notify,
+    allow_cleanup: Notify,
     cleaned: AtomicBool,
 }
 #[async_trait]
@@ -739,7 +741,8 @@ impl Tool for BlockingTool {
         std::future::pending().await
     }
     async fn cleanup(&self, _: ToolContext) -> Result<()> {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        self.cleanup_started.notify_one();
+        self.allow_cleanup.notified().await;
         self.cleaned.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -749,6 +752,8 @@ async fn shutdown_and_recovery(fixture: &impl Fixture) {
     let tool = Arc::new(BlockingTool {
         spec: spec("block", RetryPolicy::Never),
         started: Notify::new(),
+        cleanup_started: Notify::new(),
+        allow_cleanup: Notify::new(),
         cleaned: AtomicBool::new(false),
     });
     let agent = agent(
@@ -764,8 +769,25 @@ async fn shutdown_and_recovery(fixture: &impl Fixture) {
     tokio::time::timeout(Duration::from_secs(10), tool.started.notified())
         .await
         .unwrap();
+    // Cancelling the first shutdown future while cleanup is in progress leaves the scheduler
+    // running and the store lease held until a later shutdown joins it.
+    {
+        let mut first_shutdown = Box::pin(host.shutdown());
+        tokio::select! {
+            result = &mut first_shutdown => panic!("shutdown finished before cleanup: {result:?}"),
+            () = tool.cleanup_started.notified() => {}
+        }
+    }
+    assert!(!tool.cleaned.load(Ordering::SeqCst));
+    assert!(matches!(
+        Host::start(store.clone(), agent.clone(), options()),
+        Err(Error::StoreBusy)
+    ));
+    tool.allow_cleanup.notify_one();
     host.shutdown().await.unwrap();
     assert!(tool.cleaned.load(Ordering::SeqCst));
+    // Repeated shutdown is idempotent once cleanup has joined.
+    host.shutdown().await.unwrap();
     assert!(!store.status(id).await.unwrap().cancel_requested);
     let store = fixture.reopen(store).await;
     let mut host = start(&store, agent);
@@ -954,11 +976,12 @@ async fn precision_null_depth_ownership_and_key_order_idempotency(fixture: &impl
     .config(ModelConfig::new("exact").with_temperature(0.11))
     .build()
     .unwrap();
-    // Different object key orders share the same idempotency identity, even with preserve_order.
-    let first_input: Value = serde_json::from_str(r#"{"x":1,"y":2}"#).unwrap();
-    let second_input: Value = serde_json::from_str(r#"{"y":2,"x":1}"#).unwrap();
+    // Difficult f64 values and different object key orders share the same idempotency identity,
+    // even when `serde_json/preserve_order` is enabled.
+    let first_input: Value = serde_json::from_str(r#"{"x":1.0000000000000007,"y":2}"#).unwrap();
+    let second_input: Value = serde_json::from_str(r#"{"y":2,"x":1.0000000000000007}"#).unwrap();
     let id = store
-        .accept(&agent, "precise", "key-order", first_input, None)
+        .accept(&agent, "precise", "key-order", first_input.clone(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1012,10 +1035,18 @@ async fn precision_null_depth_ownership_and_key_order_idempotency(fixture: &impl
         Phase::Settled(Settlement::Completed(Value::Null))
     );
     let store = fixture.reopen(store).await;
+    let loaded = store.status(id).await.unwrap();
+    assert_eq!(loaded.input, first_input);
     assert_eq!(
-        store.status(id).await.unwrap().phase,
+        loaded.phase,
         Phase::Settled(Settlement::Completed(Value::Null))
     );
+    assert_eq!(loaded.history, state.history);
+    assert_eq!(store.history("precise").await.unwrap(), state.history);
+    assert!(matches!(
+        &loaded.history[1],
+        HistoryEntry::Exchange { response, .. } if response.output == Some(Value::Null)
+    ));
     fixture.close(store).await;
 }
 

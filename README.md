@@ -4,7 +4,7 @@ A resumable agent engine for Rust. One engine runs an agent in memory or as a du
 
 ```toml
 [dependencies]
-agent-rs = "0.2"
+agent-rs = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # For typed tools and typed input or output:
 schemars = "1"

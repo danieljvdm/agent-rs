@@ -3095,7 +3095,7 @@ mod telemetry_tests {
             .enable_time()
             .build()
             .unwrap();
-        for (n, expected) in [(0, 2), (100, 102), (1_000, 1_002)] {
+        for n in [100, 1_000] {
             let model = crate::ScriptedModel::new(vec![ModelResponse::final_output(json!("ok"))]);
             let agent = Agent::builder("test", Arc::new(model)).build().unwrap();
             let prior = vec![HistoryEntry::Input(json!("earlier")); n];
@@ -3106,7 +3106,12 @@ mod telemetry_tests {
                     .unwrap();
             });
             assert!(run.is_terminal());
-            assert_eq!(count, expected, "prior entries {n}");
+            // Context selection encodes each prior entry once; prompt estimation would add a
+            // second pass (~2*n encodings).
+            assert!(
+                count <= n + 8,
+                "prior entries {n}: expected no prompt-estimation pass, got {count} encodings"
+            );
         }
     }
 

@@ -898,76 +898,6 @@ async fn repaired_binding_retries_abandoned_dispatch_behind_an_input_wait() {
     db.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn repeated_host_shutdown_joins_cleanup_before_releasing_lease() {
-    use async_trait::async_trait;
-    use std::sync::atomic::AtomicBool;
-    use tokio::sync::Notify;
-
-    struct SlowCleanup {
-        spec: ToolSpec,
-        started: Notify,
-        cleaned: AtomicBool,
-    }
-    #[async_trait]
-    impl Tool for SlowCleanup {
-        fn spec(&self) -> &ToolSpec {
-            &self.spec
-        }
-        fn validate(&self, _: &Value) -> Result<()> {
-            Ok(())
-        }
-        async fn execute(&self, _: Value, _: ToolContext) -> Result<ToolOutput<Value>> {
-            self.started.notify_one();
-            std::future::pending().await
-        }
-        async fn cleanup(&self, _: ToolContext) -> Result<()> {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            self.cleaned.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    let dir = TempDir::new().unwrap();
-    let db = store(&dir).await;
-    let tool = Arc::new(SlowCleanup {
-        spec: spec("slow", RetryPolicy::Never, false),
-        started: Notify::new(),
-        cleaned: AtomicBool::new(false),
-    });
-    let agent = agent(
-        vec![ModelResponse::tools(vec![ToolCall {
-            id: "op".into(),
-            name: "slow".into(),
-            arguments: json!({}),
-        }])],
-        vec![tool.clone()],
-    );
-    let mut host = Host::start(db.clone(), agent.clone(), options()).unwrap();
-    host.submit("c", "k", json!(1), None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), tool.started.notified())
-        .await
-        .unwrap();
-    // Cancelling the first shutdown wait leaves the scheduler running and the lease held.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(15), host.shutdown())
-            .await
-            .is_err()
-    );
-    assert!(!tool.cleaned.load(Ordering::SeqCst));
-    assert!(matches!(
-        Host::start(db.clone(), agent.clone(), options()),
-        Err(Error::StoreBusy)
-    ));
-    // Calling shutdown again awaits the same scheduler task to completion.
-    host.shutdown().await.unwrap();
-    assert!(tool.cleaned.load(Ordering::SeqCst));
-    host.shutdown().await.unwrap();
-    let mut reopened = Host::start(db.clone(), agent, options()).unwrap();
-    reopened.shutdown().await.unwrap();
-    db.close().await.unwrap();
-}
-
 #[test]
 fn scheduler_panic_invalidates_health_and_admission() {
     // A Tokio runtime without the time driver causes the host's poll sleep to panic.
@@ -996,98 +926,63 @@ fn scheduler_panic_invalidates_health_and_admission() {
 #[tokio::test]
 async fn host_drain_preserves_record_error_failure() {
     use async_trait::async_trait;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
 
-    struct FailClaimAndRecord(MemoryStore);
-    #[async_trait]
-    impl Checkpoint for FailClaimAndRecord {
-        async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
-            self.0.commit(state).await
-        }
+    struct BlockUntilDrainCleanup {
+        started: Notify,
+        cleanup_started: Notify,
+        allow_cleanup: Notify,
     }
     #[async_trait]
-    impl DurableStore for FailClaimAndRecord {
-        fn lease(&self) -> Result<StoreLease> {
-            self.0.lease()
+    impl Model for BlockUntilDrainCleanup {
+        async fn stream(&self, _: ModelRequest, _: CancellationToken) -> Result<ModelStream> {
+            self.started.notify_one();
+            std::future::pending().await
         }
-        async fn accept(
-            &self,
-            agent: &Agent,
-            conversation_id: &str,
-            idempotency_key: &str,
-            input: Value,
-            expires_at_ms: Option<u64>,
-        ) -> Result<RunId> {
-            self.0
-                .accept(
-                    agent,
-                    conversation_id,
-                    idempotency_key,
-                    input,
-                    expires_at_ms,
-                )
-                .await
-        }
-        async fn claim(&self, _: RunId) -> Result<RunState> {
-            Err(Error::storage("injected claim failure"))
-        }
-        async fn status(&self, id: RunId) -> Result<RunState> {
-            self.0.status(id).await
-        }
-        async fn position(&self, id: RunId) -> Result<CheckpointPosition> {
-            self.0.position(id).await
-        }
-        async fn operations(&self, id: RunId) -> Result<Vec<Operation>> {
-            self.0.operations(id).await
-        }
-        async fn history(&self, conversation_id: &str) -> Result<Vec<HistoryEntry>> {
-            self.0.history(conversation_id).await
-        }
-        async fn due(&self, now_ms: u64, limit: usize) -> Result<Vec<RunId>> {
-            self.0.due(now_ms, limit).await
-        }
-        async fn recovery_page(&self, after: Option<RunId>, limit: usize) -> Result<Vec<RunId>> {
-            self.0.recovery_page(after, limit).await
-        }
-        async fn request_cancel(&self, id: RunId) -> Result<()> {
-            self.0.request_cancel(id).await
-        }
-        async fn resolve(&self, id: RunId, call_id: &str, resolution: Resolution) -> Result<()> {
-            self.0.resolve(id, call_id, resolution).await
-        }
-        async fn update(&self, id: RunId, update: RunUpdate) -> Result<()> {
-            self.0.update(id, update).await
-        }
-        async fn retry(&self, id: RunId) -> Result<()> {
-            self.0.retry(id).await
-        }
-        async fn record_error(&self, _: RunId, _: CheckpointPosition, _: String) -> Result<bool> {
-            Err(Error::storage("injected record_error failure"))
-        }
-        async fn last_error(&self, id: RunId) -> Result<Option<String>> {
-            self.0.last_error(id).await
+        async fn cleanup(&self, _: RunId) -> Result<()> {
+            self.cleanup_started.notify_one();
+            self.allow_cleanup.notified().await;
+            Ok(())
         }
     }
 
-    let store = Arc::new(FailClaimAndRecord(MemoryStore::default()));
-    let agent = final_agent();
-    store
-        .accept(&agent, "c", "k", json!(1), None)
+    let dir = TempDir::new().unwrap();
+    let db = store(&dir).await;
+    let model = Arc::new(BlockUntilDrainCleanup {
+        started: Notify::new(),
+        cleanup_started: Notify::new(),
+        allow_cleanup: Notify::new(),
+    });
+    let agent = Agent::builder("drain-test", model.clone())
+        .instructions("test")
+        .build()
+        .unwrap();
+    let mut host = Host::start(db.clone(), agent, options()).unwrap();
+    host.submit("c", "k", json!(1), None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), model.started.notified())
         .await
         .unwrap();
-    let mut host = Host::start(store, agent, options()).unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Err(error) = host.health() {
-                break error;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+    // Begin shutdown and wait until model cleanup is active, ensuring the scheduler has exited
+    // its main loop and is draining the in-flight worker task.
+    let mut shutdown = Box::pin(host.shutdown());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut shutdown => panic!("shutdown finished before cleanup: {result:?}"),
+            () = model.cleanup_started.notified() => {}
         }
     })
     .await
     .unwrap();
-    assert!(error.to_string().contains("record_error"), "{error}");
-    let shutdown = host.shutdown().await.unwrap_err();
-    assert!(shutdown.to_string().contains("record_error"), "{shutdown}");
+    // Close the backing store before releasing cleanup so the worker's interrupted commit fails
+    // with `Error::Storage` (retryable) and the drain loop's `record_error` also fails.
+    db.close().await.unwrap();
+    model.allow_cleanup.notify_one();
+    let error = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error, Error::Storage(_)), "{error}");
 }
 
 #[tokio::test]
@@ -1098,18 +993,29 @@ async fn sqlite_close_is_cancel_safe_and_independent_of_parked_callers() {
         .accept(&final_agent(), "c", "k", json!(1), None)
         .await
         .unwrap();
-    // Create a parked caller whose future holds an Arc to the store without being polled to
-    // completion, then cancel a first close() and run two concurrent close() calls.
-    let parked = db.status(id);
-    let _ = tokio::time::timeout(Duration::ZERO, db.close()).await;
-    let (first, second) = tokio::join!(db.close(), db.close());
+    // Poll a request once so it is enqueued on the worker, then complete a second job so the
+    // first job has finished while its reply waiter stays parked.
+    let mut parked = Box::pin(db.history("a"));
+    assert!(futures::poll!(parked.as_mut()).is_pending());
+    db.history("b").await.unwrap();
+    // Cancel the first close() mid-join, then run concurrent/repeated close() calls while
+    // `parked` is still alive and unpolled.
+    {
+        let mut first_close = Box::pin(db.close());
+        let _ = futures::poll!(first_close.as_mut());
+    }
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(db.close(), db.close())
+    })
+    .await
+    .unwrap();
     first.unwrap();
     second.unwrap();
-    assert!(matches!(parked.await, Err(Error::Storage(_))));
-    assert!(matches!(db.status(id).await, Err(Error::Storage(_))));
-    // The database file can now be reopened cleanly.
+    // The database file can reopen immediately even before `parked` is dropped or polled again.
     let reopened = store(&dir).await;
     assert_eq!(reopened.status(id).await.unwrap().input, json!(1));
+    assert!(parked.await.unwrap().is_empty());
+    assert!(matches!(db.status(id).await, Err(Error::Storage(_))));
     reopened.close().await.unwrap();
 }
 

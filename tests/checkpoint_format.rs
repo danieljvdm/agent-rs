@@ -209,68 +209,8 @@ async fn corrupt_or_foreign_data_is_a_storage_error() {
     }
 }
 
-#[tokio::test]
-async fn difficult_decimals_and_temperature_round_trip_and_drive() {
-    let dir = TempDir::new().unwrap();
-    let db = SqliteStore::open(dir.path().join("decimals.sqlite"))
-        .await
-        .unwrap();
-    let agent = Agent::builder(
-        "temp-test",
-        Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
-            json!(1),
-        )])),
-    )
-    .config(ModelConfig::new("scripted").with_temperature(0.11))
-    .build()
-    .unwrap();
-    let input = json!(1.0000000000000007_f64);
-    let id = db
-        .accept(&agent, "c", "k", input.clone(), None)
-        .await
-        .unwrap();
-    let mut state = db.claim(id).await.unwrap();
-    assert_eq!(state.input, input);
-    agent
-        .drive(&mut state, &db, RunControl::default())
-        .await
-        .unwrap();
-    assert_eq!(state.phase, Phase::Settled(Settlement::Completed(json!(1))));
-    let loaded = db.status(id).await.unwrap();
-    assert_eq!(loaded.input, input);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn null_final_output_round_trips_and_legacy_tool_turns_decode_unchanged() {
-    let dir = TempDir::new().unwrap();
-    let db = SqliteStore::open(dir.path().join("null.sqlite"))
-        .await
-        .unwrap();
-    let agent = Agent::builder(
-        "null-test",
-        Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
-            serde_json::Value::Null,
-        )])),
-    )
-    .build()
-    .unwrap();
-    let id = db.accept(&agent, "c", "k", json!("q"), None).await.unwrap();
-    let mut state = db.claim(id).await.unwrap();
-    agent
-        .drive(&mut state, &db, RunControl::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        state.phase,
-        Phase::Settled(Settlement::Completed(serde_json::Value::Null))
-    );
-    // Compare decoded RunState history, not re-encoded JSON.
-    let loaded = db.status(id).await.unwrap();
-    assert_eq!(state.history, loaded.history);
-    assert_eq!(db.history("c").await.unwrap(), state.history);
-    db.close().await.unwrap();
-
+#[test]
+fn legacy_null_tool_turn_decodes_with_none_output() {
     // A persisted tool turn with `"output": null` still decodes with `output: None`.
     let tool_turn: ModelResponse = serde_json::from_str(
         r#"{"output":null,"tools":[{"id":"c1","name":"t","arguments":{}}],"usage":{"input":1,"output":2}}"#,
@@ -431,16 +371,120 @@ fn legacy_uuid_json_round_trips_transparently_with_newtype_ids() {
 
 #[tokio::test]
 async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("legacy-deep.sqlite");
-    let nest = |depth: usize| {
+    fn nest(depth: usize) -> serde_json::Value {
         let mut value = json!(0);
         for _ in 0..depth {
             value = json!([value]);
         }
         value
-    };
-    let deep65 = nest(65);
+    }
+    fn insert_legacy_settled(
+        conn: &Connection,
+        agent: &Agent,
+        conversation: &str,
+        id: RunId,
+        input: &serde_json::Value,
+    ) {
+        let binding = serde_json::to_string(agent.binding()).unwrap();
+        let limits = serde_json::to_string(agent.limits()).unwrap();
+        let progress = serde_json::to_string(&json!({
+            "cancel_requested": false,
+            "phase": {"Settled": {"Completed": "old-done"}},
+            "usage": {"model_calls": 1, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
+            "pending_response": null,
+            "operations": [],
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
+             VALUES(?1,?2,'old-key',1,'legacy-agent',?3,?4,?5,NULL,'[]')",
+            rusqlite::params![
+                id.to_string(),
+                conversation,
+                binding,
+                serde_json::to_string(input).unwrap(),
+                limits
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
+             VALUES(?1,?2,1,1,1,?3,1,NULL,0)",
+            rusqlite::params![id.to_string(), conversation, progress],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,?2,0,?3)",
+            rusqlite::params![
+                id.to_string(),
+                conversation,
+                serde_json::to_string(&HistoryEntry::Input(input.clone())).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    fn insert_legacy_pending(
+        conn: &Connection,
+        agent: &Agent,
+        tool: &Arc<dyn Tool>,
+        conversation: &str,
+        id: RunId,
+        call_id: &str,
+        args: &serde_json::Value,
+    ) {
+        let binding = serde_json::to_string(agent.binding()).unwrap();
+        let limits = serde_json::to_string(agent.limits()).unwrap();
+        let call = ToolCall {
+            id: call_id.into(),
+            name: "ask".into(),
+            arguments: args.clone(),
+        };
+        let op = Operation::new(
+            call.clone(),
+            tool.spec().clone(),
+            format!("{id}/{call_id}"),
+            OperationStatus::Waiting(WaitRequest::Input {
+                prompt: "continue?".into(),
+            }),
+        );
+        let progress = serde_json::to_string(&json!({
+            "cancel_requested": false,
+            "phase": "Tools",
+            "usage": {"model_calls": 1, "tool_calls": 1, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
+            "pending_response": ModelResponse::tools(vec![call]),
+            "operations": [&op],
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
+             VALUES(?1,?2,'pending-key',1,'legacy-agent',?3,'\"start\"',?4,NULL,'[]')",
+            rusqlite::params![id.to_string(), conversation, binding, limits],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
+             VALUES(?1,?2,1,1,1,?3,0,NULL,0)",
+            rusqlite::params![id.to_string(), conversation, progress],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,?2,0,?3)",
+            rusqlite::params![
+                id.to_string(),
+                conversation,
+                serde_json::to_string(&HistoryEntry::Input(json!("start"))).unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operations(run_id,call_id,operation) VALUES(?1,?2,?3)",
+            rusqlite::params![id.to_string(), call_id, serde_json::to_string(&op).unwrap()],
+        )
+        .unwrap();
+    }
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("legacy-deep.sqlite");
     let tool = typed_tool::<serde_json::Value, serde_json::Value, _, _>(
         ToolSpec::new("ask", "1").with_retry(RetryPolicy::ReadOnly),
         |_, _| async {
@@ -460,9 +504,7 @@ async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() 
     .build()
     .unwrap();
 
-    // Seed a valid v2 database, then write two pre-upgrade 0.2.4-shaped runs containing
-    // 65-level nested JSON (above the new 64-level cap for new data, well within serde_json's
-    // 128-level decoder limit): one settled conversation history and one unsettled waiting run.
+    // Seed a valid v2 database so the raw pre-upgrade rows below sit in real v2 tables.
     let db = SqliteStore::open(&path).await.unwrap();
     let seed_id = db
         .accept(&agent, "seed", "k", json!("seed"), None)
@@ -474,344 +516,105 @@ async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() 
     seed_state.apply_commit(outcome).unwrap();
     db.close().await.unwrap();
 
-    let settled_id = RunId::new_v4();
-    let pending_id = RunId::new_v4();
+    // Populate pre-upgrade rows at depth 65 (fast path) and 113 (envelope-verified legacy path),
+    // plus a 126-deep standalone history entry whose wrapped `prior_context` hits serde_json's
+    // 128-level recursion limit.
+    let legacy_cases: Vec<_> = [65_usize, 113]
+        .into_iter()
+        .map(|depth| (depth, nest(depth), RunId::new_v4(), RunId::new_v4()))
+        .collect();
     {
         let conn = Connection::open(&path).unwrap();
-        let binding = serde_json::to_string(agent.binding()).unwrap();
-        let limits = serde_json::to_string(agent.limits()).unwrap();
-
-        // 1. Pre-upgrade settled run whose accepted input has 65 nested arrays.
-        let deep_input_json = serde_json::to_string(&deep65).unwrap();
-        let deep_entry_json = serde_json::to_string(&HistoryEntry::Input(deep65.clone())).unwrap();
-        let settled_progress = serde_json::to_string(&json!({
-            "cancel_requested": false,
-            "phase": {"Settled": {"Completed": "old-done"}},
-            "usage": {"model_calls": 1, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
-            "pending_response": null,
-            "operations": [],
-        }))
-        .unwrap();
-        conn.execute(
-            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
-             VALUES(?1,'legacy-deep','old-key',1,'legacy-agent',?2,?3,?4,NULL,'[]')",
-            rusqlite::params![settled_id.to_string(), binding, deep_input_json, limits],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
-             VALUES(?1,'legacy-deep',1,1,1,?2,1,NULL,0)",
-            rusqlite::params![settled_id.to_string(), settled_progress],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,'legacy-deep',0,?2)",
-            rusqlite::params![settled_id.to_string(), deep_entry_json],
-        )
-        .unwrap();
-
-        // 2. Pre-upgrade unsettled run waiting on an operation whose arguments have 65 nested arrays.
-        let call = ToolCall {
-            id: "wait-op".into(),
-            name: "ask".into(),
-            arguments: deep65.clone(),
-        };
-        let op = Operation::new(
-            call.clone(),
-            tool.spec().clone(),
-            format!("{pending_id}/wait-op"),
-            OperationStatus::Waiting(WaitRequest::Input {
-                prompt: "continue?".into(),
-            }),
-        );
-        let pending_response = ModelResponse::tools(vec![call]);
-        let pending_progress = serde_json::to_string(&json!({
-            "cancel_requested": false,
-            "phase": "Tools",
-            "usage": {"model_calls": 1, "tool_calls": 1, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
-            "pending_response": pending_response,
-            "operations": [&op],
-        }))
-        .unwrap();
-        let op_json = serde_json::to_string(&op).unwrap();
-        let entry_json = serde_json::to_string(&HistoryEntry::Input(json!("start"))).unwrap();
-        conn.execute(
-            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
-             VALUES(?1,'legacy-pending','pending-key',1,'legacy-agent',?2,'\"start\"',?3,NULL,'[]')",
-            rusqlite::params![pending_id.to_string(), binding, limits],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
-             VALUES(?1,'legacy-pending',1,1,1,?2,0,NULL,0)",
-            rusqlite::params![pending_id.to_string(), pending_progress],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,'legacy-pending',0,?2)",
-            rusqlite::params![pending_id.to_string(), entry_json],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO operations(run_id,call_id,operation) VALUES(?1,'wait-op',?2)",
-            rusqlite::params![pending_id.to_string(), op_json],
-        )
-        .unwrap();
+        for (depth, value, settled_id, pending_id) in &legacy_cases {
+            insert_legacy_settled(
+                &conn,
+                &agent,
+                &format!("legacy-{depth}"),
+                *settled_id,
+                value,
+            );
+            insert_legacy_pending(
+                &conn,
+                &agent,
+                &tool,
+                &format!("legacy-{depth}-pending"),
+                *pending_id,
+                &format!("wait-{depth}"),
+                value,
+            );
+        }
+        insert_legacy_settled(&conn, &agent, "legacy-126", RunId::new_v4(), &nest(126));
     }
 
     let db = SqliteStore::open(&path).await.unwrap();
-    // Case A: Pre-upgrade 65-deep conversation history remains readable and preserved in
-    // `prior_context` when accepting new normal runs, while new 65-deep input is still refused.
-    assert_eq!(db.status(settled_id).await.unwrap().input, deep65);
-    assert!(matches!(
-        db.accept(
-            &agent,
-            "legacy-deep",
-            "reject-new-deep",
-            deep65.clone(),
-            None
+    let mut verified = Vec::new();
+    for (depth, deep, settled_id, pending_id) in &legacy_cases {
+        let conv = format!("legacy-{depth}");
+        let call_id = format!("wait-{depth}");
+        let turn_agent = Agent::builder(
+            "legacy-agent",
+            Arc::new(ScriptedModel::new(vec![
+                ModelResponse::final_output(json!(format!("followed-{depth}"))),
+                ModelResponse::final_output(json!(format!("resumed-{depth}"))),
+            ])),
         )
-        .await,
-        Err(Error::Input(_))
-    ));
-    let next_id = db
-        .accept(&agent, "legacy-deep", "follow-up", json!("follow-up"), None)
-        .await
-        .unwrap();
-    let mut next = db.claim(next_id).await.unwrap();
-    assert_eq!(
-        next.prior_context,
-        vec![HistoryEntry::Input(deep65.clone())]
-    );
-    agent
-        .drive(&mut next, &db, RunControl::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        next.phase,
-        Phase::Settled(Settlement::Completed(json!("followed-up")))
-    );
-
-    // Case B: Unsettled pre-upgrade run with a 65-deep pending operation refuses a new 65-deep
-    // reply, accepts a bounded reply, and completes cleanly.
-    assert!(matches!(
-        db.resolve(pending_id, "wait-op", Resolution::Input(deep65.clone()))
-            .await,
-        Err(Error::Input(_))
-    ));
-    db.resolve(pending_id, "wait-op", Resolution::Input(json!("ok")))
-        .await
-        .unwrap();
-    let mut pending = db.claim(pending_id).await.unwrap();
-    agent
-        .drive(&mut pending, &db, RunControl::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        pending.phase,
-        Phase::Settled(Settlement::Completed(json!("resumed")))
-    );
-    db.close().await.unwrap();
-
-    // Everything written above deserializes cleanly on reopen.
-    let reopened = SqliteStore::open(&path).await.unwrap();
-    assert_eq!(
-        reopened.status(next_id).await.unwrap().prior_context,
-        vec![HistoryEntry::Input(deep65.clone())]
-    );
-    assert_eq!(
-        reopened.status(pending_id).await.unwrap().phase,
-        Phase::Settled(Settlement::Completed(json!("resumed")))
-    );
-    assert_eq!(
-        reopened.operations(pending_id).await.unwrap()[0]
-            .call
-            .arguments,
-        deep65
-    );
-
-    // Case C: Deeper legacy data above the 112-level fast path (113 nested arrays) whose actual
-    // serialized envelopes still decode under serde_json's 128-level recursion limit.
-    let deep113 = nest(113);
-    let deep113_settled = RunId::new_v4();
-    let deep113_pending = RunId::new_v4();
-    let deep127_nondecodable = RunId::new_v4();
-    reopened.close().await.unwrap();
-    {
-        let conn = Connection::open(&path).unwrap();
-        let binding = serde_json::to_string(agent.binding()).unwrap();
-        let limits = serde_json::to_string(agent.limits()).unwrap();
-        let settled_progress = serde_json::to_string(&json!({
-            "cancel_requested": false,
-            "phase": {"Settled": {"Completed": "old-113"}},
-            "usage": {"model_calls": 1, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
-            "pending_response": null,
-            "operations": [],
-        }))
-        .unwrap();
-        conn.execute(
-            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
-             VALUES(?1,'legacy-113','old-key',1,'legacy-agent',?2,?3,?4,NULL,'[]')",
-            rusqlite::params![
-                deep113_settled.to_string(),
-                binding,
-                serde_json::to_string(&deep113).unwrap(),
-                limits
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
-             VALUES(?1,'legacy-113',1,1,1,?2,1,NULL,0)",
-            rusqlite::params![deep113_settled.to_string(), settled_progress],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,'legacy-113',0,?2)",
-            rusqlite::params![
-                deep113_settled.to_string(),
-                serde_json::to_string(&HistoryEntry::Input(deep113.clone())).unwrap()
-            ],
-        )
+        .tool(tool.clone())
+        .build()
         .unwrap();
 
-        // Unsettled run with a 113-deep waiting operation argument.
-        let call = ToolCall {
-            id: "wait-113".into(),
-            name: "ask".into(),
-            arguments: deep113.clone(),
-        };
-        let op = Operation::new(
-            call.clone(),
-            tool.spec().clone(),
-            format!("{deep113_pending}/wait-113"),
-            OperationStatus::Waiting(WaitRequest::Input {
-                prompt: "continue?".into(),
-            }),
+        assert_eq!(db.status(*settled_id).await.unwrap().input, *deep);
+        assert!(matches!(
+            db.accept(&turn_agent, &conv, "reject-new-deep", deep.clone(), None)
+                .await,
+            Err(Error::Input(_))
+        ));
+        let next_id = db
+            .accept(&turn_agent, &conv, "follow-up", json!("follow-up"), None)
+            .await
+            .unwrap();
+        let mut next = db.claim(next_id).await.unwrap();
+        assert_eq!(next.prior_context, vec![HistoryEntry::Input(deep.clone())]);
+        turn_agent
+            .drive(&mut next, &db, RunControl::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            next.phase,
+            Phase::Settled(Settlement::Completed(json!(format!("followed-{depth}"))))
         );
-        let pending_response = ModelResponse::tools(vec![call]);
-        let pending_progress = serde_json::to_string(&json!({
-            "cancel_requested": false,
-            "phase": "Tools",
-            "usage": {"model_calls": 1, "tool_calls": 1, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
-            "pending_response": pending_response,
-            "operations": [&op],
-        }))
-        .unwrap();
-        conn.execute(
-            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
-             VALUES(?1,'legacy-113-pending','pending-key',1,'legacy-agent',?2,'\"start\"',?3,NULL,'[]')",
-            rusqlite::params![deep113_pending.to_string(), binding, limits],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
-             VALUES(?1,'legacy-113-pending',1,1,1,?2,0,NULL,0)",
-            rusqlite::params![deep113_pending.to_string(), pending_progress],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,'legacy-113-pending',0,?2)",
-            rusqlite::params![
-                deep113_pending.to_string(),
-                serde_json::to_string(&HistoryEntry::Input(json!("start"))).unwrap()
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO operations(run_id,call_id,operation) VALUES(?1,'wait-113',?2)",
-            rusqlite::params![
-                deep113_pending.to_string(),
-                serde_json::to_string(&op).unwrap()
-            ],
-        )
-        .unwrap();
 
-        // Case D: Real non-decodable envelope boundary — a 126-deep HistoryEntry::Input decodes
-        // as a standalone history row (126 + 1 = 127 <= serde_json's limit) but exceeds
-        // serde_json's recursion limit when wrapped in `runs.prior_context` (Vec<HistoryEntry>:
-        // 126 + 2 = 128).
-        let deep126 = nest(126);
-        conn.execute(
-            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
-             VALUES(?1,'legacy-126','old-key',1,'legacy-agent',?2,?3,?4,NULL,'[]')",
-            rusqlite::params![
-                deep127_nondecodable.to_string(),
-                binding,
-                serde_json::to_string(&deep126).unwrap(),
-                limits
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
-             VALUES(?1,'legacy-126',1,1,1,?2,1,NULL,0)",
-            rusqlite::params![deep127_nondecodable.to_string(), settled_progress],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,'legacy-126',0,?2)",
-            rusqlite::params![
-                deep127_nondecodable.to_string(),
-                serde_json::to_string(&HistoryEntry::Input(deep126)).unwrap()
-            ],
-        )
-        .unwrap();
+        assert!(matches!(
+            db.resolve(*pending_id, &call_id, Resolution::Input(deep.clone()))
+                .await,
+            Err(Error::Input(_))
+        ));
+        db.resolve(*pending_id, &call_id, Resolution::Input(json!("ok")))
+            .await
+            .unwrap();
+        let mut pending = db.claim(*pending_id).await.unwrap();
+        turn_agent
+            .drive(&mut pending, &db, RunControl::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            pending.phase,
+            Phase::Settled(Settlement::Completed(json!(format!("resumed-{depth}"))))
+        );
+        verified.push((*depth, next_id, *pending_id, deep.clone()));
     }
 
-    let agent2 = Agent::builder(
-        "legacy-agent",
-        Arc::new(ScriptedModel::new(vec![
-            ModelResponse::final_output(json!("followed-113")),
-            ModelResponse::final_output(json!("resumed-113")),
-        ])),
-    )
-    .tool(tool.clone())
-    .build()
-    .unwrap();
-    let db = SqliteStore::open(&path).await.unwrap();
-    // 113-deep conversation history stays accepted, preserved, and readable across reopen.
-    let next113_id = db
-        .accept(&agent2, "legacy-113", "follow-up", json!("follow-up"), None)
-        .await
-        .unwrap();
-    let mut next113 = db.claim(next113_id).await.unwrap();
-    assert_eq!(
-        next113.prior_context,
-        vec![HistoryEntry::Input(deep113.clone())]
-    );
-    agent2
-        .drive(&mut next113, &db, RunControl::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        next113.phase,
-        Phase::Settled(Settlement::Completed(json!("followed-113")))
-    );
-    // 113-deep unsettled waiting operation resolves, completes, and reopens cleanly.
-    db.resolve(deep113_pending, "wait-113", Resolution::Input(json!("ok")))
-        .await
-        .unwrap();
-    let mut pending113 = db.claim(deep113_pending).await.unwrap();
-    agent2
-        .drive(&mut pending113, &db, RunControl::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        pending113.phase,
-        Phase::Settled(Settlement::Completed(json!("resumed-113")))
-    );
     // Real non-decodable boundaries are rejected before writing unreadable rows:
-    // (1) 126-deep history entry is readable standalone, yet non-decodable in `prior_context`,
+    // (1) 126-deep history entry decodes standalone (127 containers), yet fails in `prior_context`
+    //     (`Vec<HistoryEntry>`, 128 containers),
     // (2) 125-deep operation argument in `checkpoints.progress` exceeds serde_json's limit.
     assert_eq!(db.history("legacy-126").await.unwrap().len(), 1);
     assert!(matches!(
-        db.accept(&agent2, "legacy-126", "follow-up", json!("hi"), None)
+        db.accept(&agent, "legacy-126", "follow-up", json!("hi"), None)
             .await,
         Err(Error::Input(_))
     ));
     let probe_id = db
-        .accept(&agent2, "boundary-op", "k", json!("start"), None)
+        .accept(&agent, "boundary-op", "k", json!("start"), None)
         .await
         .unwrap();
     let mut bad_op_state = db.claim(probe_id).await.unwrap();
@@ -832,20 +635,23 @@ async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() 
     ));
     db.close().await.unwrap();
 
-    let final_db = SqliteStore::open(&path).await.unwrap();
-    assert_eq!(
-        final_db.status(next113_id).await.unwrap().prior_context,
-        vec![HistoryEntry::Input(deep113.clone())]
-    );
-    assert_eq!(
-        final_db.status(deep113_pending).await.unwrap().phase,
-        Phase::Settled(Settlement::Completed(json!("resumed-113")))
-    );
-    assert_eq!(
-        final_db.operations(deep113_pending).await.unwrap()[0]
-            .call
-            .arguments,
-        deep113
-    );
-    final_db.close().await.unwrap();
+    // Everything written above deserializes cleanly on reopen.
+    let reopened = SqliteStore::open(&path).await.unwrap();
+    for (depth, next_id, pending_id, deep) in verified {
+        assert_eq!(
+            reopened.status(next_id).await.unwrap().prior_context,
+            vec![HistoryEntry::Input(deep.clone())]
+        );
+        assert_eq!(
+            reopened.status(pending_id).await.unwrap().phase,
+            Phase::Settled(Settlement::Completed(json!(format!("resumed-{depth}"))))
+        );
+        assert_eq!(
+            reopened.operations(pending_id).await.unwrap()[0]
+                .call
+                .arguments,
+            deep
+        );
+    }
+    reopened.close().await.unwrap();
 }

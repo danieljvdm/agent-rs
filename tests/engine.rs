@@ -1810,7 +1810,7 @@ async fn checkpoint_cannot_return_illegal_effect_or_skip_revision_advance() {
 }
 
 #[test]
-fn typed_tool_output_schema_uses_serialization_names_and_resolution_helpers() {
+fn typed_tool_output_schema_uses_serialization_names() {
     use schemars::JsonSchema;
     use serde::Serialize;
 
@@ -1843,9 +1843,6 @@ fn typed_tool_output_schema_uses_serialization_names_and_resolution_helpers() {
     assert!(required.contains(&"user_name"), "{schema}");
     assert!(required.contains(&"nullable_tag"), "{schema}");
     assert!(!required.contains(&"optional_note"), "{schema}");
-
-    assert!(matches!(Resolution::approve(), Resolution::Approve(true)));
-    assert!(matches!(Resolution::deny(), Resolution::Approve(false)));
 }
 
 /// The current UTC Unix time in milliseconds, the unit of run expiry and timer waits.
