@@ -2,6 +2,6 @@
 default: patch
 ---
 
-# Size `ModelRequest::remaining_tokens` using fitted derived context
+# Size post-assembly output room from included derived context
 
-Use the assembled turn's fitted derived context instead of the `ContextPolicy` maximum cap when sizing a request's output allowance after context assembly, so unanchored turns such as the first turn after compaction do not starve `remaining_tokens` when actual derived context is small.
+After compaction, a large context policy allowance could leave only one token for a reply. The engine now counts the derived context included in the request and keeps the existing safety margin.
