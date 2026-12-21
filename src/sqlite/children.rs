@@ -12,8 +12,8 @@ use super::{
     upsert_operations,
 };
 use crate::types::{
-    MAX_COMPAT_JSON_DEPTH, STATE_VERSION, check_json_depth_limit, check_persisted_entry_depth,
-    check_persisted_operation_depth, check_persisted_phase_depth, check_persisted_response_depth,
+    STATE_VERSION, classify_entry_depth, classify_operation_depth, classify_progress_depth,
+    classify_value_depth, verify_persisted_envelope,
 };
 use crate::{AttachedChild, Error, ParentRun, Result, RunId, RunState};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -77,28 +77,51 @@ pub(super) fn changed(
             .map(|(_, len)| len)
             .filter(|len| *len <= child.history.len())
             .unwrap_or(0);
-        check_persisted_phase_depth(&child.phase).map_err(Error::input)?;
-        if let Some(response) = &child.pending_response {
-            check_persisted_response_depth(response).map_err(Error::input)?;
+        let progress_depth = classify_progress_depth(
+            &child.phase,
+            child.pending_response.as_ref(),
+            &child.operations,
+        )?;
+        let progress = encode(&ProgressRef::of(child))?;
+        if progress_depth.needs_verify() {
+            verify_persisted_envelope::<Progress>(&progress)?;
         }
-        for op in &child.operations {
-            check_persisted_operation_depth(op).map_err(Error::input)?;
-        }
+        let mut history = Vec::with_capacity(child.history.len().saturating_sub(history_from));
         for entry in &child.history[history_from..] {
-            check_persisted_entry_depth(entry).map_err(Error::input)?;
+            let depth = classify_entry_depth(entry)?;
+            let encoded = encode(entry)?;
+            if depth.needs_verify() {
+                verify_persisted_envelope::<crate::HistoryEntry>(&encoded)?;
+            }
+            history.push(encoded);
+        }
+        let mut operations = Vec::with_capacity(child.operations.len());
+        for op in &child.operations {
+            let depth = classify_operation_depth(op)?;
+            let encoded = encode(op)?;
+            if depth.needs_verify() {
+                verify_persisted_envelope::<crate::Operation>(&encoded)?;
+            }
+            operations.push((op.call.id.clone(), encoded));
         }
         let acceptance = match known {
             Some(_) => None,
             None => {
-                check_json_depth_limit(&child.binding, MAX_COMPAT_JSON_DEPTH)
-                    .map_err(Error::input)?;
-                check_json_depth_limit(&child.input, MAX_COMPAT_JSON_DEPTH)
-                    .map_err(Error::input)?;
+                let binding_depth = classify_value_depth(&child.binding)?;
+                let binding = encode(&child.binding)?;
+                if binding_depth.needs_verify() {
+                    verify_persisted_envelope::<serde_json::Value>(&binding)?;
+                }
+                let input_depth = classify_value_depth(&child.input)?;
+                let input = encode(&child.input)?;
+                if input_depth.needs_verify() {
+                    verify_persisted_envelope::<serde_json::Value>(&input)?;
+                }
                 Some(Acceptance {
                     conversation: child.conversation_id.clone(),
                     agent_id: child.agent_id.clone(),
-                    binding: encode(&child.binding)?,
-                    input: encode(&child.input)?,
+                    binding,
+                    input,
                     limits: encode(&child.limits)?,
                     expires_at: sql_time(child.expires_at_ms),
                 })
@@ -110,15 +133,11 @@ pub(super) fn changed(
             call_id: call_id.clone(),
             conversation: child.conversation_id.clone(),
             revision: child.revision,
-            progress: encode(&ProgressRef::of(child))?,
+            progress,
             history_len: child.history.len(),
             history_from,
-            history: (child.history[history_from..].iter())
-                .map(encode)
-                .collect::<Result<_>>()?,
-            operations: (child.operations.iter())
-                .map(|op| Ok((op.call.id.clone(), encode(op)?)))
-                .collect::<Result<_>>()?,
+            history,
+            operations,
             acceptance,
         });
     }

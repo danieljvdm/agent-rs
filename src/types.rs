@@ -13,12 +13,35 @@ pub(crate) const STATE_VERSION: u32 = 1;
 /// resolutions, and bindings. Keeps newly created payloads well within `serde_json`'s 128-level
 /// recursion limit.
 pub(crate) const MAX_JSON_DEPTH: usize = 64;
-/// Maximum JSON container nesting depth permitted when re-encoding pre-existing persisted values
-/// (`prior_context`, existing operations/responses/progress on resume). Leaves headroom for the
-/// deepest persisted envelope (`RunState` + `children` + `prior_context` + `HistoryEntry` = 10
-/// wrapper levels; `112 + 10 = 122 < 128`) so pre-upgrade readable histories and in-flight runs
-/// remain usable without allowing un-deserializable rows to be written.
+/// Fast safe threshold for already-stored values: any value nested at most 112 levels fits
+/// inside every persisted envelope (`serde_json`'s 128-level recursion limit) with zero extra
+/// serialization or allocations.
 pub(crate) const MAX_COMPAT_JSON_DEPTH: usize = 112;
+/// Hard ceiling matching `serde_json`'s default recursion limit. Values deeper than this can
+/// never be decoded by `serde_json` in any envelope, and bounding recursion here prevents
+/// unbounded serialization or parsing before validating rare 113..=128 legacy envelopes.
+pub(crate) const MAX_SERDE_JSON_DEPTH: usize = 128;
+
+/// Classification of an already-stored JSON value's nesting depth against the fast safe
+/// threshold ([`MAX_COMPAT_JSON_DEPTH`]) and hard decoder ceiling ([`MAX_SERDE_JSON_DEPTH`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistedDepth {
+    /// At most 112 levels: guaranteed decodable in every persisted envelope without re-parsing.
+    FastSafe,
+    /// Between 113 and 128 levels: verify against the exact serialized envelope before writing.
+    VerifyEnvelope,
+}
+impl PersistedDepth {
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::FastSafe, Self::FastSafe) => Self::FastSafe,
+            _ => Self::VerifyEnvelope,
+        }
+    }
+    pub(crate) fn needs_verify(self) -> bool {
+        matches!(self, Self::VerifyEnvelope)
+    }
+}
 
 /// Rejects JSON values nested deeper than `limit` without allocating.
 /// Recursion is strictly bounded to `limit` frames.
@@ -59,23 +82,6 @@ pub(crate) fn check_json_depth(value: &Value) -> std::result::Result<(), &'stati
     check_json_depth_limit(value, MAX_JSON_DEPTH)
 }
 
-pub(crate) fn check_entry_depth_limit(
-    entry: &HistoryEntry,
-    limit: usize,
-) -> std::result::Result<(), &'static str> {
-    match entry {
-        HistoryEntry::Input(value) => check_json_depth_limit(value, limit),
-        HistoryEntry::Steering { .. } | HistoryEntry::Compaction { .. } => Ok(()),
-        HistoryEntry::Exchange { response, results } => {
-            check_response_depth_limit(response, limit)?;
-            for result in results {
-                check_json_depth_limit(&result.value, limit)?;
-            }
-            Ok(())
-        }
-    }
-}
-
 pub(crate) fn check_response_depth_limit(
     response: &ModelResponse,
     limit: usize,
@@ -95,48 +101,89 @@ pub(crate) fn check_response_depth(
     check_response_depth_limit(response, MAX_JSON_DEPTH)
 }
 
-pub(crate) fn check_operation_depth_limit(
-    op: &Operation,
-    limit: usize,
-) -> std::result::Result<(), &'static str> {
-    check_json_depth_limit(&op.call.arguments, limit)?;
-    check_json_depth_limit(&op.spec.input_schema, limit)?;
+pub(crate) fn classify_value_depth(value: &Value) -> Result<PersistedDepth> {
+    if check_json_depth_limit(value, MAX_COMPAT_JSON_DEPTH).is_ok() {
+        return Ok(PersistedDepth::FastSafe);
+    }
+    check_json_depth_limit(value, MAX_SERDE_JSON_DEPTH).map_err(Error::input)?;
+    Ok(PersistedDepth::VerifyEnvelope)
+}
+
+pub(crate) fn classify_response_depth(response: &ModelResponse) -> Result<PersistedDepth> {
+    if check_response_depth_limit(response, MAX_COMPAT_JSON_DEPTH).is_ok() {
+        return Ok(PersistedDepth::FastSafe);
+    }
+    check_response_depth_limit(response, MAX_SERDE_JSON_DEPTH).map_err(Error::input)?;
+    Ok(PersistedDepth::VerifyEnvelope)
+}
+
+pub(crate) fn classify_entry_depth(entry: &HistoryEntry) -> Result<PersistedDepth> {
+    match entry {
+        HistoryEntry::Input(value) => classify_value_depth(value),
+        HistoryEntry::Steering { .. } | HistoryEntry::Compaction { .. } => {
+            Ok(PersistedDepth::FastSafe)
+        }
+        HistoryEntry::Exchange { response, results } => {
+            let mut depth = classify_response_depth(response)?;
+            for result in results {
+                depth = depth.merge(classify_value_depth(&result.value)?);
+            }
+            Ok(depth)
+        }
+    }
+}
+
+pub(crate) fn classify_operation_depth(op: &Operation) -> Result<PersistedDepth> {
+    let mut depth = classify_value_depth(&op.call.arguments)?
+        .merge(classify_value_depth(&op.spec.input_schema)?);
     if let OperationStatus::Complete(result) = &op.status {
-        check_json_depth_limit(&result.value, limit)?;
+        depth = depth.merge(classify_value_depth(&result.value)?);
     }
-    Ok(())
+    Ok(depth)
 }
 
-pub(crate) fn check_phase_depth_limit(
+pub(crate) fn classify_progress_depth(
     phase: &Phase,
-    limit: usize,
-) -> std::result::Result<(), &'static str> {
-    if let Phase::Settled(Settlement::Completed(value)) = phase {
-        check_json_depth_limit(value, limit)?;
+    pending_response: Option<&ModelResponse>,
+    operations: &[Operation],
+) -> Result<PersistedDepth> {
+    let mut depth = match phase {
+        Phase::Settled(Settlement::Completed(value)) => classify_value_depth(value)?,
+        _ => PersistedDepth::FastSafe,
+    };
+    if let Some(response) = pending_response {
+        depth = depth.merge(classify_response_depth(response)?);
+    }
+    for op in operations {
+        depth = depth.merge(classify_operation_depth(op)?);
+    }
+    Ok(depth)
+}
+
+/// Verifies that an encoded JSON envelope whose values already passed the 128-level recursion
+/// guard deserializes cleanly under `serde_json`'s default recursion limit.
+pub(crate) fn verify_persisted_envelope<T: serde::de::DeserializeOwned>(
+    encoded: &str,
+) -> Result<()> {
+    serde_json::from_str::<T>(encoded)
+        .map(|_| ())
+        .map_err(|_| Error::input("JSON value exceeds maximum nesting depth"))
+}
+
+/// Validates retained `prior_context`: uses the zero-allocation 112-level fast path for normal
+/// data, rejects > 128 levels immediately without serializing, and for rare 113..=128 legacy
+/// entries verifies that the actual `Vec<HistoryEntry>` envelope deserializes cleanly under
+/// `serde_json`'s default recursion limit.
+pub(crate) fn check_prior_context_envelope(entries: &[HistoryEntry]) -> Result<()> {
+    let mut depth = PersistedDepth::FastSafe;
+    for entry in entries {
+        depth = depth.merge(classify_entry_depth(entry)?);
+    }
+    if depth.needs_verify() {
+        let encoded = serde_json::to_string(entries).map_err(Error::input)?;
+        verify_persisted_envelope::<Vec<HistoryEntry>>(&encoded)?;
     }
     Ok(())
-}
-
-pub(crate) fn check_persisted_entry_depth(
-    entry: &HistoryEntry,
-) -> std::result::Result<(), &'static str> {
-    check_entry_depth_limit(entry, MAX_COMPAT_JSON_DEPTH)
-}
-
-pub(crate) fn check_persisted_response_depth(
-    response: &ModelResponse,
-) -> std::result::Result<(), &'static str> {
-    check_response_depth_limit(response, MAX_COMPAT_JSON_DEPTH)
-}
-
-pub(crate) fn check_persisted_operation_depth(
-    op: &Operation,
-) -> std::result::Result<(), &'static str> {
-    check_operation_depth_limit(op, MAX_COMPAT_JSON_DEPTH)
-}
-
-pub(crate) fn check_persisted_phase_depth(phase: &Phase) -> std::result::Result<(), &'static str> {
-    check_phase_depth_limit(phase, MAX_COMPAT_JSON_DEPTH)
 }
 /// Identifies a run: a random UUID assigned when the run is accepted.
 pub type RunId = Uuid;
