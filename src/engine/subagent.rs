@@ -379,7 +379,11 @@ pub(super) fn admit(
         &mut state.operations[index].status,
         OperationStatus::Child { run_id: child.id },
     );
-    state.usage.tool_calls += 1;
+    state.usage.tool_calls = state
+        .usage
+        .tool_calls
+        .checked_add(1)
+        .expect("delegation exceeded parent tool call limit");
     debug_assert!(
         state.usage.tool_calls <= state.limits.max_tool_calls,
         "delegation exceeded parent tool call limit"

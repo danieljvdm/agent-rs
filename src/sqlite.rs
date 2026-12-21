@@ -152,10 +152,28 @@ impl Queue {
     /// independent of any caller future parked on a reply or waiting for queue capacity.
     fn close(&self) {
         self.slots.close();
-        if let Ok(mut state) = self.state.lock() {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.closed = true;
+        self.wake.notify_all();
+    }
+    /// Runs when the worker exits (normally after draining, or abnormally via panic): closes
+    /// the semaphore and queue, and drops any remaining queued jobs outside the lock so their
+    /// reply senders wake callers with an error and their permits are released.
+    fn abort(&self) {
+        self.slots.close();
+        let drained = {
+            let mut state = match self.state.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             state.closed = true;
             self.wake.notify_all();
-        }
+            std::mem::take(&mut state.jobs)
+        };
+        drop(drained);
     }
     fn pop(&self) -> Option<QueuedJob> {
         let mut state = self.state.lock().ok()?;
@@ -167,6 +185,25 @@ impl Queue {
                 return None;
             }
             state = self.wake.wait(state).ok()?;
+        }
+    }
+}
+struct WorkerExitGuard {
+    queue: Arc<Queue>,
+}
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.queue.abort();
+    }
+}
+struct OpenGuard {
+    queue: Arc<Queue>,
+    disarmed: bool,
+}
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.queue.close();
         }
     }
 }
@@ -372,6 +409,201 @@ fn first_keyed_read(error: rusqlite::Error) -> Error {
         Error::storage(error)
     }
 }
+fn is_sqlite_internal_object(name: &str) -> bool {
+    name.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite_"))
+}
+
+fn table_columns(
+    connection: &Connection,
+    table: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(Error::storage)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(Error::storage)?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(Error::storage)
+}
+
+fn check_table_columns(
+    connection: &Connection,
+    objects: &HashMap<String, String>,
+    table: &str,
+    expected: &[&str],
+    required: bool,
+) -> Result<()> {
+    match objects.get(table).map(String::as_str) {
+        None if !required => return Ok(()),
+        Some("table") => {}
+        _ => {
+            return Err(Error::incompatible(format!(
+                "SQLite database schema does not match agent-rs ({table})"
+            )));
+        }
+    }
+    let actual = table_columns(connection, table)?;
+    let wanted: std::collections::HashSet<&str> = expected.iter().copied().collect();
+    if actual.len() != wanted.len() || !actual.iter().all(|col| wanted.contains(col.as_str())) {
+        return Err(Error::incompatible(format!(
+            "SQLite database table `{table}` has incompatible columns"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates schema version, ownership, and column structure strictly read-only before any
+/// persistent PRAGMA (such as `journal_mode = WAL`) or DDL runs.
+fn verify_schema_readonly(connection: &Connection, version: i64) -> Result<()> {
+    if version != 0 && version != STORAGE_VERSION {
+        return Err(Error::incompatible(format!(
+            "SQLite schema version {version}"
+        )));
+    }
+    let mut objects = HashMap::new();
+    {
+        let mut stmt = connection
+            .prepare("SELECT type, name FROM sqlite_master")
+            .map_err(Error::storage)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(Error::storage)?;
+        for row in rows {
+            let (kind, name) = row.map_err(Error::storage)?;
+            if !is_sqlite_internal_object(&name) {
+                objects.insert(name, kind);
+            }
+        }
+    }
+    if version == 0 {
+        if !objects.is_empty() {
+            return Err(Error::incompatible(
+                "SQLite database holds objects this store did not create",
+            ));
+        }
+        return Ok(());
+    }
+    const CORE_TABLES: &[(&str, &[&str])] = &[
+        (
+            "runs",
+            &[
+                "id",
+                "conversation",
+                "idempotency_key",
+                "version",
+                "agent_id",
+                "binding",
+                "input",
+                "limits",
+                "expires_at",
+                "prior_context",
+            ],
+        ),
+        (
+            "checkpoints",
+            &[
+                "run_id",
+                "conversation",
+                "generation",
+                "revision",
+                "history_len",
+                "progress",
+                "settled",
+                "wake_at",
+                "recover",
+                "last_error",
+            ],
+        ),
+        (
+            "history",
+            &["sequence", "run_id", "conversation", "ordinal", "entry"],
+        ),
+        ("operations", &["run_id", "call_id", "operation"]),
+    ];
+    const OPTIONAL_TABLES: &[(&str, &[&str])] = &[
+        (
+            "children",
+            &[
+                "child_id",
+                "root_id",
+                "ordinal",
+                "call_id",
+                "revision",
+                "history_len",
+                "progress",
+            ],
+        ),
+        (
+            "steering",
+            &[
+                "run_id",
+                "sequence",
+                "id",
+                "idempotency_key",
+                "instruction",
+                "bytes",
+                "applied_revision",
+            ],
+        ),
+        (
+            "automations",
+            &[
+                "id",
+                "agent_id",
+                "binding",
+                "revision",
+                "schedule_version",
+                "state",
+                "schedule",
+                "last_error",
+            ],
+        ),
+        (
+            "automation_cursors",
+            &[
+                "automation_id",
+                "agent_id",
+                "enabled",
+                "next_at",
+                "last_run",
+            ],
+        ),
+        (
+            "automation_occurrences",
+            &[
+                "sequence",
+                "automation_id",
+                "schedule_version",
+                "scheduled_at",
+                "observed_at",
+                "coalesced",
+                "run_id",
+            ],
+        ),
+        ("memory_meta", &["id", "version"]),
+        (
+            "memory_sources",
+            &["scope", "id", "revision", "text", "trust"],
+        ),
+        ("memory_records", &["scope", "id", "version", "record"]),
+        (
+            "memory_dependencies",
+            &["scope", "record_id", "source_id", "revision"],
+        ),
+    ];
+    for &(table, cols) in CORE_TABLES {
+        check_table_columns(connection, &objects, table, cols, true)?;
+    }
+    for &(table, cols) in OPTIONAL_TABLES {
+        check_table_columns(connection, &objects, table, cols, false)?;
+    }
+    Ok(())
+}
+
 impl Database {
     fn open(path: &Path, options: &SqliteOptions, counters: Arc<Counters>) -> Result<Self> {
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
@@ -427,35 +659,7 @@ impl Database {
             } else {
                 Error::storage
             })?;
-        if version != 0 && version != STORAGE_VERSION {
-            return Err(Error::incompatible(format!(
-                "SQLite schema version {version}"
-            )));
-        }
-        let tables: std::collections::HashSet<String> = {
-            let mut stmt = connection
-                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-                .map_err(Error::storage)?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(Error::storage)?;
-            rows.collect::<rusqlite::Result<_>>()
-                .map_err(Error::storage)?
-        };
-        if version == 0 {
-            if !tables.is_empty() {
-                return Err(Error::incompatible(
-                    "SQLite database holds tables this store did not create",
-                ));
-            }
-        } else if !["runs", "checkpoints", "history", "operations"]
-            .iter()
-            .all(|table| tables.contains(*table))
-        {
-            return Err(Error::incompatible(
-                "SQLite database schema does not match agent-rs",
-            ));
-        }
+        verify_schema_readonly(&connection, version)?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(Error::storage)?;
@@ -859,8 +1063,11 @@ impl SqliteStore {
         let (ready_tx, ready_rx) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("agent-rs-sqlite".into())
-            .spawn(
-                move || match Database::open(&path, &options, worker_counters) {
+            .spawn(move || {
+                let _exit_guard = WorkerExitGuard {
+                    queue: worker_queue.clone(),
+                };
+                match Database::open(&path, &options, worker_counters) {
                     Ok(mut database) => {
                         if ready_tx.send(Ok(())).is_err() {
                             return;
@@ -872,19 +1079,37 @@ impl SqliteStore {
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
                     }
-                },
-            )
+                }
+            })
             .map_err(Error::storage)?;
-        match ready_rx.await.map_err(Error::storage)? {
-            Ok(()) => Ok(Self {
-                queue,
-                close_state: AsyncMutex::new(CloseState::Running(Some(thread))),
-                counters,
-                slot: HostSlot::default(),
-                history_hints: Mutex::new(HashMap::new()),
-                child_hints: Mutex::new(HashMap::new()),
-            }),
+        let mut open_guard = OpenGuard {
+            queue: queue.clone(),
+            disarmed: false,
+        };
+        let ready = match ready_rx.await {
+            Ok(ready) => ready,
             Err(error) => {
+                open_guard.disarmed = true;
+                queue.close();
+                let _ = thread.join();
+                return Err(Error::storage(error));
+            }
+        };
+        match ready {
+            Ok(()) => {
+                open_guard.disarmed = true;
+                Ok(Self {
+                    queue,
+                    close_state: AsyncMutex::new(CloseState::Running(Some(thread))),
+                    counters,
+                    slot: HostSlot::default(),
+                    history_hints: Mutex::new(HashMap::new()),
+                    child_hints: Mutex::new(HashMap::new()),
+                })
+            }
+            Err(error) => {
+                open_guard.disarmed = true;
+                queue.close();
                 let _ = thread.join();
                 Err(error)
             }
@@ -1454,5 +1679,133 @@ mod tests {
         let reopened = SqliteStore::open(&path).await.unwrap();
         reopened.close().await.unwrap();
         drop(inherited);
+    }
+
+    /// Dropping an `open_with` future after the worker opens the database and sends `ready_tx`
+    /// must still close the queue, exit the worker, and release the `.lock` file.
+    #[tokio::test]
+    async fn dropped_open_after_ready_send_tears_down_worker_and_releases_lock() {
+        use std::task::{Context, Poll, Waker};
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("parked-open.sqlite");
+        let lock_path = directory.path().join("parked-open.sqlite.lock");
+        {
+            let mut open_fut = Box::pin(SqliteStore::open(&path));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // First poll spawns the worker thread and registers on `ready_rx`.
+            assert!(matches!(open_fut.as_mut().poll(&mut cx), Poll::Pending));
+            // Wait deterministically until the worker has acquired the process lock (proving
+            // `Database::open` succeeded and sent on `ready_tx`), without polling `open_fut` again.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path)
+                    && matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "worker never acquired lock");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Give the worker a moment to finish `ready_tx.send(Ok(()))` and enter `pop()`.
+            std::thread::sleep(Duration::from_millis(10));
+            // Dropping `open_fut` here must close the queue and wake the worker to exit.
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reopened = loop {
+            match SqliteStore::open(&path).await {
+                Ok(store) => break store,
+                Err(Error::StoreBusy) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(error) => panic!("unexpected reopen error: {error}"),
+            }
+        };
+        reopened.close().await.unwrap();
+    }
+
+    /// If a job panics on the SQLite worker thread while `SqliteStore` stays alive, every
+    /// pending queued job, semaphore-blocked caller, and subsequent call fails promptly,
+    /// permits are released, and the process lock is freed.
+    #[tokio::test]
+    async fn panicking_worker_job_fails_pending_and_subsequent_calls_and_releases_lock() {
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("panic-worker.sqlite");
+        let db = Arc::new(SqliteStore::open(&path).await.unwrap());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let gate_entered = entered.clone();
+        let gate_release = release.clone();
+        // Job 1 holds the worker so we can deterministically fill the queue behind a panic.
+        let blocker = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.call(move |_| {
+                    gate_entered.wait();
+                    gate_release.wait();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .unwrap();
+        // Job 2 will panic immediately after Job 1 finishes.
+        let panicker = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.call(|_| -> Result<()> { panic!("injected sqlite worker panic") })
+                    .await
+            })
+        };
+        // Fill the remaining 62 queue slots (64 capacity - 1 running - 1 panicker) plus 1 extra
+        // caller actively awaiting a semaphore permit.
+        let mut queued = Vec::new();
+        for _ in 0..63 {
+            let db = db.clone();
+            queued.push(tokio::spawn(async move { db.call(|_| Ok(())).await }));
+        }
+        // Wait until all 62 queued jobs are in the queue and at least 1 caller is waiting on
+        // the semaphore (permits == 0).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if db.queue.slots.available_permits() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Release Job 1 so Job 2 panics on the worker thread.
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            blocker.await.unwrap().unwrap();
+            assert!(matches!(panicker.await.unwrap(), Err(Error::Storage(_))));
+            for task in queued {
+                assert!(matches!(task.await.unwrap(), Err(Error::Storage(_))));
+            }
+            // Subsequent calls must also fail immediately without hanging.
+            assert!(matches!(
+                db.status(RunId::new_v4()).await,
+                Err(Error::Storage(_))
+            ));
+            // `close()` joins the panicked worker and reports the panic.
+            let err = db.close().await.unwrap_err();
+            assert!(err.to_string().contains("panicked"), "{err}");
+        })
+        .await
+        .expect("abnormal worker exit must wake/fail all pending and future callers");
+        // The process lock was released on unwind, so reopening succeeds immediately.
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        reopened.close().await.unwrap();
     }
 }
