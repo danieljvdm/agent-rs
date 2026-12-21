@@ -1138,8 +1138,12 @@ impl Definition {
                     let estimate = self.estimate(state);
                     // Assemble context after the dispatch checkpoint and inside the operation's
                     // deadline, so the checkpoint can contribute history and preparation is bounded.
-                    let (mut history, derived_context) =
+                    let (mut history, derived_context, derived_bytes) =
                         assemble(state, self.context_policy.as_ref(), &operation_cancel).await?;
+                    let unused_derived = self
+                        .context_policy
+                        .as_ref()
+                        .map_or(0, |(_, max)| max.saturating_sub(derived_bytes));
                     // A summary request sends what the compaction will cover and its instruction,
                     // not the recent entries it keeps: those are sent as recorded afterwards.
                     // What it sends is the start of the turn's own context, so a provider's
@@ -1154,7 +1158,8 @@ impl Definition {
                                 .count();
                             history.truncate(history.len().saturating_sub(kept));
                             let instruction = window.instruction();
-                            let overhead = self.overhead_bytes() + instruction.len();
+                            let overhead = self.overhead_bytes().saturating_sub(unused_derived)
+                                + instruction.len();
                             let max_bytes =
                                 window.summary_context_bytes(estimate.density, overhead, forced);
                             // Its oldest entries are left out if even that does not fit, after
@@ -1196,25 +1201,28 @@ impl Definition {
                         }
                     }
                     if let Some(window) = window {
+                        let request_estimate = estimate.without_unused_derived(unused_derived);
                         // A summary request's context may have been cut, so it is measured as
                         // sent, and it never needs more than the longest summary that is used.
                         let room = match turn {
-                            Turn::Chat => window.output_room(estimate),
+                            Turn::Chat => window.output_room(request_estimate),
                             Turn::Compact(_) => {
-                                let tokens = (estimate.density)
-                                    .tokens(self.overhead_bytes() + encoded_len(&history));
-                                let instruction_tokens = history
-                                    .last()
-                                    .map_or(0, |entry| estimate.density.tokens(encoded_len(entry)));
-                                let uncertain = estimate
+                                let request_overhead =
+                                    self.overhead_bytes().saturating_sub(unused_derived);
+                                let tokens = (request_estimate.density)
+                                    .tokens(request_overhead + encoded_len(&history));
+                                let instruction_tokens = history.last().map_or(0, |entry| {
+                                    request_estimate.density.tokens(encoded_len(entry))
+                                });
+                                let uncertain = request_estimate
                                     .uncertain
                                     .saturating_add(instruction_tokens)
                                     .min(tokens);
-                                (window.output_room(compaction::Estimate {
+                                (window.output_room(compaction::Estimate::new(
                                     tokens,
                                     uncertain,
-                                    density: estimate.density,
-                                }))
+                                    request_estimate.density,
+                                )))
                                 .min(window.summary_tokens.saturating_mul(2))
                             }
                         };
