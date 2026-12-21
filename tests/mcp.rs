@@ -1001,3 +1001,64 @@ async fn user_cancellation_preserves_mutation_uncertainty_and_joins_cleanup() {
     assert_reaped(root.path());
     client.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn oversized_unsent_request_fails_known_and_keeps_connection_usable() {
+    let root = TempDir::new().unwrap();
+    let client = connect_with(
+        root.path(),
+        McpOptions::default().with_max_message_bytes(4096),
+    )
+    .await;
+    let write = client
+        .tool("write_file", "write", policy(RetryPolicy::Never))
+        .unwrap();
+    let echo = client
+        .tool("echo", "echo", policy(RetryPolicy::ReadOnly))
+        .unwrap();
+    let state = drive(agent(
+        vec![
+            ModelResponse::tools(vec![call(
+                "too-big",
+                "write",
+                json!({"path": "never.txt", "content": "x".repeat(8192)}),
+            )]),
+            ModelResponse::tools(vec![call("small", "echo", json!({"text": "ok"}))]),
+            ModelResponse::final_output(json!("done")),
+        ],
+        vec![write, echo],
+        Limits::default(),
+    ))
+    .await;
+    assert_eq!(
+        state.phase,
+        Phase::Settled(Settlement::Completed(json!("done")))
+    );
+    // The oversized request was rejected before writing to stdin, so the mutation never ran,
+    // was reported as a known failure (not Unknown), and left the connection healthy.
+    assert!(!client.is_closed());
+    assert!(!root.path().join("never.txt").exists());
+    assert_eq!(calls(root.path()), 1);
+    let HistoryEntry::Exchange { results: first, .. } = &state.history[1] else {
+        panic!("expected first exchange: {:?}", state.history);
+    };
+    assert!(first[0].is_error);
+    assert!(
+        first[0].value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("message limit"),
+        "{}",
+        first[0].value
+    );
+    let HistoryEntry::Exchange {
+        results: second, ..
+    } = &state.history[2]
+    else {
+        panic!("expected second exchange: {:?}", state.history);
+    };
+    assert!(!second[0].is_error);
+    assert_eq!(second[0].value["structuredContent"]["text"], json!("ok"));
+    client.close().await.unwrap();
+    assert_reaped(root.path());
+}

@@ -1900,3 +1900,66 @@ async fn custom_description_preserves_codemode_result_mapping() {
     assert!(err.value["error"].as_str().unwrap().contains("boom"));
     assert!(err.value.get("child_run_id").is_none());
 }
+
+#[test]
+fn zero_memory_budget_is_rejected_by_builder_and_runtimes() {
+    let zero = ScriptLimits::default().with_max_memory_bytes(0);
+    assert!(matches!(
+        code_mode(vec![search(counter())])
+            .script_limits(zero.clone())
+            .build(),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        QuickJs.start("return 1;", &functions(), &zero, CancellationToken::new()),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        Subprocess::new(std::env::current_exe().unwrap()).start(
+            "return 1;",
+            &functions(),
+            &zero,
+            CancellationToken::new(),
+        ),
+        Err(Error::Config(_))
+    ));
+}
+
+#[test]
+fn empty_log_lines_are_bounded_within_byte_budget() {
+    let limits = ScriptLimits::default().with_max_log_bytes(8);
+    let (steps, logs) = script(
+        &QuickJs,
+        "for (let i = 0; i < 1000; i++) console.log(''); return 'ok';",
+        &limits,
+        echo,
+    );
+    assert_eq!(ended(&steps), &Step::Returned(json!("ok")));
+    assert_eq!(logs.len(), 9, "{logs:?}");
+    assert_eq!(logs[8], "[992 more log lines dropped]");
+}
+
+#[tokio::test]
+async fn thrown_script_records_first_100_calls_in_issue_order_across_mixed_rounds() {
+    let mut mixed = vec![("search", json!({"wrong": 1})); 99];
+    mixed.push(("search", json!({"q": "hundredth"})));
+    mixed.push(("search", json!({"wrong": 2})));
+    let model = fake_model(Fake::new(vec![
+        blocked(&mixed),
+        Step::Blocked(vec![]),
+        threw("boom"),
+    ]));
+    let output = turn(&model, vec![input("x"), round(0, &["hundredth"])])
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let calls = output["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 100);
+    assert_eq!(calls[0]["status"], json!("rejected"));
+    assert_eq!(
+        calls[99],
+        json!({"tool": "search", "id": "c0", "status": "succeeded"})
+    );
+    assert_eq!(output["calls_omitted"], json!(1));
+}

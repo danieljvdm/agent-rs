@@ -1646,6 +1646,184 @@ async fn input_and_latest_exchange_that_cannot_fit_fail_inside_the_model_operati
     assert_eq!(state.usage.model_calls, 2);
 }
 
+#[test]
+fn nonfinite_temperature_is_rejected_at_build() {
+    let model: Arc<dyn Model> = Arc::new(ScriptedModel::new(vec![]));
+    for temperature in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let result = Agent::builder("temp", model.clone())
+            .config(ModelConfig::new("exact").with_temperature(temperature))
+            .build();
+        assert!(matches!(result, Err(Error::Config(_))), "{temperature}");
+    }
+}
+
+#[tokio::test]
+async fn dropped_in_memory_run_cancels_attempt_and_preserves_history_across_resume() {
+    use tokio::sync::Notify;
+
+    struct BlockOnTurn {
+        block_turn: u32,
+        started: Notify,
+        seen_cancel: Mutex<Option<CancellationToken>>,
+        responses: Mutex<std::collections::VecDeque<ModelResponse>>,
+    }
+    #[async_trait]
+    impl Model for BlockOnTurn {
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            cancel: CancellationToken,
+        ) -> Result<ModelStream> {
+            if request.turn == self.block_turn {
+                *self.seen_cancel.lock().unwrap() = Some(cancel);
+                self.started.notify_one();
+                std::future::pending().await
+            }
+            let response = self.responses.lock().unwrap().pop_front().unwrap();
+            Ok(Box::pin(stream::iter([Ok(ModelEvent::Response(response))])))
+        }
+    }
+
+    // Turn 1 runs a tool and commits the exchange; turn 2 blocks and is dropped by the caller.
+    let model = Arc::new(BlockOnTurn {
+        block_turn: 2,
+        started: Notify::new(),
+        seen_cancel: Mutex::new(None),
+        responses: Mutex::new(
+            [
+                ModelResponse::tools(vec![call("c1", "echo", json!(1))]),
+                ModelResponse::final_output(json!("finished")),
+            ]
+            .into(),
+        ),
+    });
+    let tool =
+        typed_tool::<u32, u32, _, _>(
+            spec("echo"),
+            |v, _| async move { Ok(ToolOutput::Complete(v)) },
+        );
+    let agent = agent(model.clone(), vec![tool], Limits::default());
+    let mut conversation = Conversation::default();
+    {
+        let mut run = Box::pin(agent.run(&mut conversation, "go"));
+        tokio::select! {
+            result = &mut run => panic!("run finished unexpectedly: {result:?}"),
+            () = model.started.notified() => {}
+        }
+        // Dropping `run` triggers the drop guard: active model attempt is cancelled and the
+        // committed turn-1 exchange is restored into `conversation`.
+    }
+    assert!(
+        model
+            .seen_cancel
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("turn 2 did not start")
+            .is_cancelled(),
+        "dropped run must cancel the active model attempt"
+    );
+    assert!(conversation.last_run.is_some());
+    assert_eq!(conversation.history.len(), 2);
+    // Resuming completes the run without duplicating the already-published entries.
+    let answer = agent
+        .resume(&mut conversation, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(answer, "finished");
+    assert_eq!(conversation.history.len(), 3);
+    assert!(matches!(
+        &conversation.history[0],
+        HistoryEntry::Input(value) if *value == json!("go")
+    ));
+    assert!(matches!(
+        &conversation.history[1],
+        HistoryEntry::Exchange { results, .. } if results.len() == 1 && results[0].value == json!(1)
+    ));
+    assert!(matches!(
+        &conversation.history[2],
+        HistoryEntry::Exchange { response, results }
+            if response.output == Some(json!("finished")) && results.is_empty()
+    ));
+}
+
+#[tokio::test]
+async fn checkpoint_cannot_mutate_completed_output_or_skip_revision_advance() {
+    struct TamperOutput;
+    #[async_trait]
+    impl Checkpoint for TamperOutput {
+        async fn commit(&self, state: &mut RunState) -> Result<()> {
+            state.revision += 1;
+            if let Phase::Settled(Settlement::Completed(output)) = &mut state.phase {
+                *output = json!("tampered");
+            }
+            Ok(())
+        }
+    }
+    struct NoRevisionAdvance;
+    #[async_trait]
+    impl Checkpoint for NoRevisionAdvance {
+        async fn commit(&self, _: &mut RunState) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    for (name, checkpoint) in [
+        ("tamper", &TamperOutput as &dyn Checkpoint),
+        ("no_advance", &NoRevisionAdvance as &dyn Checkpoint),
+    ] {
+        let model = Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
+            json!("honest"),
+        )]));
+        let agent = agent(model, vec![], Limits::default());
+        let mut run = state(&agent);
+        let error = agent
+            .drive(&mut run, checkpoint, RunControl::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Storage(_)), "{name}: {error}");
+    }
+}
+
+#[test]
+fn typed_tool_output_schema_uses_serialization_names_and_resolution_helpers() {
+    use schemars::JsonSchema;
+    use serde::Serialize;
+
+    #[derive(Serialize, JsonSchema)]
+    struct WireOutput {
+        #[serde(rename = "user_name")]
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        optional_note: Option<String>,
+        nullable_tag: Option<String>,
+    }
+
+    let tool = typed_tool::<Value, WireOutput, _, _>(spec("wire"), |_, _| async {
+        Ok(ToolOutput::Complete(WireOutput {
+            name: "a".into(),
+            optional_note: None,
+            nullable_tag: None,
+        }))
+    });
+    let schema = tool.output_schema().unwrap();
+    let properties = schema["properties"].as_object().unwrap();
+    assert!(properties.contains_key("user_name"), "{schema}");
+    assert!(!properties.contains_key("name"), "{schema}");
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(required.contains(&"user_name"), "{schema}");
+    assert!(required.contains(&"nullable_tag"), "{schema}");
+    assert!(!required.contains(&"optional_note"), "{schema}");
+
+    assert!(matches!(Resolution::approve(), Resolution::Approve(true)));
+    assert!(matches!(Resolution::deny(), Resolution::Approve(false)));
+}
+
 /// The current UTC Unix time in milliseconds, the unit of run expiry and timer waits.
 fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

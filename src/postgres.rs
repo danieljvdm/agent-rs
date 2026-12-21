@@ -60,9 +60,9 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_util::sync::CancellationToken;
 use tokio_postgres::{Client, Row, Socket, Statement, tls::MakeTlsConnect, types::ToSql};
 pub use tokio_postgres::{Config, NoTls};
+use tokio_util::sync::CancellationToken;
 
 /// The layout version in `store_metadata`. Versions 1 to 3 were pre-release layouts (1 and 2
 /// kept whole states in an `active` table; 3 had no `children` table); they are refused as

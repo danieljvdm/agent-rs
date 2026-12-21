@@ -269,10 +269,7 @@ pub(crate) fn advance(value: u64, name: &str) -> Result<u64> {
 
 /// Checks whether a stored JSON string equals `value`, independent of object key order even when
 /// a downstream crate enables `serde_json/preserve_order`. Uses exact byte equality as a fast path.
-#[cfg_attr(
-    not(any(feature = "sqlite", feature = "postgres")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
 pub(crate) fn json_matches(stored: &str, value: &Value) -> Result<bool> {
     if stored == serde_json::to_string(value).map_err(Error::storage)? {
         return Ok(true);
@@ -298,7 +295,10 @@ pub(crate) fn json_str_eq(a: &str, b: &str) -> Result<bool> {
 pub(crate) fn canonical_json(value: &Value) -> std::result::Result<String, serde_json::Error> {
     struct Canonical<'a>(&'a Value);
     impl serde::Serialize for Canonical<'_> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
             use serde::ser::{SerializeMap, SerializeSeq};
             match self.0 {
                 Value::Array(items) => {

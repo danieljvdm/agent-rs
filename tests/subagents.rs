@@ -881,6 +881,165 @@ async fn tools_and_children_share_the_window_and_a_sequential_call_waits_for_bot
     assert_eq!(state.usage.active_ms, 100 + 30 + 10);
 }
 
+#[tokio::test]
+async fn delegation_budget_enforces_parent_cap_across_orders_and_sibling_returns() {
+    struct BoundCheck {
+        cap: u32,
+        checkpoints: AtomicUsize,
+    }
+    #[async_trait]
+    impl Checkpoint for BoundCheck {
+        async fn commit(&self, state: &mut RunState) -> Result<()> {
+            assert!(
+                state.usage.tool_calls <= self.cap,
+                "checkpoint exceeded tool_calls cap {}: used {}",
+                self.cap,
+                state.usage.tool_calls
+            );
+            self.checkpoints.fetch_add(1, Ordering::SeqCst);
+            state.revision += 1;
+            Ok(())
+        }
+    }
+
+    let make_tool = |counter: Arc<AtomicUsize>| {
+        typed_tool(ToolSpec::new("count", "1"), move |_: Value, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(ToolOutput::Complete(1)) }
+        })
+    };
+    let tcall = |id: &str, name: &str| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: json!({}),
+    };
+    let scripted = |calls| {
+        Arc::new(ScriptedModel::new(vec![
+            ModelResponse::tools(calls),
+            ModelResponse::final_output(json!("done")),
+        ]))
+    };
+
+    // Case 1: cap 1 with [delegate(cap=1)] refuses child without exceeding cap.
+    // Case 2 & 3: cap 2 with [delegate(cap=1), count] AND [count, delegate(cap=1)] run sibling only.
+    for (budget, calls, expected_handlers) in [
+        (1, vec![tcall("d", "delegate")], 0),
+        (2, vec![tcall("d", "delegate"), tcall("c", "count")], 1),
+        (2, vec![tcall("c", "count"), tcall("d", "delegate")], 1),
+        (3, vec![tcall("d", "delegate"), tcall("c", "count")], 2),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let child = Agent::builder("worker", scripted(vec![tcall("w", "count")]))
+            .tool(make_tool(count.clone()))
+            .limits(
+                Limits::default()
+                    .with_max_tool_calls(1)
+                    .with_max_model_calls(2)
+                    .with_max_tokens(100)
+                    .with_active_budget(Duration::from_secs(15)),
+            )
+            .build()
+            .unwrap();
+        let parent = Agent::builder("parent", scripted(calls))
+            .tool(make_tool(count.clone()))
+            .subagents(1, [Subagent::new("delegate", "delegate", child)])
+            .limits(Limits::default().with_max_tool_calls(budget))
+            .build()
+            .unwrap();
+        let checker = BoundCheck {
+            cap: budget,
+            checkpoints: AtomicUsize::new(0),
+        };
+        let mut state = parent.new_run("c", json!("q"), &[], None).unwrap();
+        parent
+            .drive(&mut state, &checker, RunControl::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.phase,
+            Phase::Settled(Settlement::Completed(json!("done")))
+        );
+        assert!(state.usage.tool_calls <= budget);
+        assert_eq!(count.load(Ordering::SeqCst), expected_handlers);
+        assert!(checker.checkpoints.load(Ordering::SeqCst) > 0);
+    }
+
+    // Case 4: a completed child that uses 0 tools returns its reserved child slots so a subsequent
+    // delegation (1 own + 2 child) and sibling (1) fit within budget 5 (whereas 3 + 3 + 1 = 7 would not).
+    let count = Arc::new(AtomicUsize::new(0));
+    let idle_child = Agent::builder(
+        "idle",
+        Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
+            json!("ok"),
+        )])),
+    )
+    .limits(
+        Limits::default()
+            .with_max_tool_calls(2)
+            .with_max_model_calls(1)
+            .with_max_tokens(100)
+            .with_active_budget(Duration::from_secs(15)),
+    )
+    .build()
+    .unwrap();
+    let parent = Agent::builder(
+        "parent",
+        scripted(vec![
+            tcall("d1", "delegate"),
+            tcall("d2", "delegate"),
+            tcall("c", "count"),
+        ]),
+    )
+    .tool(make_tool(count.clone()))
+    .subagents(1, [Subagent::new("delegate", "delegate", idle_child)])
+    .limits(Limits::default().with_max_tool_calls(5))
+    .build()
+    .unwrap();
+    let checker = BoundCheck {
+        cap: 5,
+        checkpoints: AtomicUsize::new(0),
+    };
+    let mut state = parent.new_run("c", json!("q"), &[], None).unwrap();
+    parent
+        .drive(&mut state, &checker, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(state.children.len(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(state.usage.tool_calls, 3);
+}
+
+#[tokio::test]
+async fn unlimited_parallel_tools_with_subagents_does_not_overflow() {
+    let child = Agent::builder(
+        "child",
+        Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
+            json!("ok"),
+        )])),
+    )
+    .build()
+    .unwrap();
+    let call = ToolCall {
+        id: "call".into(),
+        name: "child".into(),
+        arguments: json!(0),
+    };
+    let model = ScriptedModel::new(vec![
+        ModelResponse::tools(vec![call]),
+        ModelResponse::final_output(json!("done")),
+    ]);
+    let agent = Agent::builder("parent", Arc::new(model))
+        .subagents(1, [Subagent::new("child", "child", child)])
+        .limits(Limits::default().with_max_parallel_tools(usize::MAX))
+        .build()
+        .unwrap();
+    let mut conversation = Conversation::default();
+    assert_eq!(
+        agent.run(&mut conversation, json!(0)).await.unwrap(),
+        json!("done")
+    );
+}
+
 #[cfg(feature = "sqlite")]
 mod durable {
     use super::*;

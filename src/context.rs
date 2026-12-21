@@ -633,7 +633,11 @@ mod tests {
                 let mut expected = base.clone();
                 let a_bytes = fit_derived(&mut actual, cap, room);
                 let e_bytes = oracle(&mut expected, cap, room);
-                assert_eq!((a_bytes, actual), (e_bytes, expected), "cap={cap} room={room}");
+                assert_eq!(
+                    (a_bytes, actual),
+                    (e_bytes, expected),
+                    "cap={cap} room={room}"
+                );
             }
         }
     }

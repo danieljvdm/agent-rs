@@ -729,9 +729,8 @@ fn decode_page(value: Value) -> Result<Page> {
         return Err(protocol("calendar page returned an error envelope"));
     }
     let has_items = object.get("items").is_some_and(Value::is_array);
-    let is_events_list =
-        object.get("kind").and_then(Value::as_str) == Some("calendar#events")
-            && !object.contains_key("items");
+    let is_events_list = object.get("kind").and_then(Value::as_str) == Some("calendar#events")
+        && !object.contains_key("items");
     if !has_items && !is_events_list {
         return Err(protocol("invalid event page"));
     }

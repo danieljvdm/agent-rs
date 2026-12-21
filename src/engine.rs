@@ -384,11 +384,7 @@ impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
     pub async fn resume(&self, conversation: &mut Conversation, control: RunControl) -> Result<O> {
         self.resume_from(conversation, control).await
     }
-    async fn resume_from(
-        &self,
-        conversation: &mut Conversation,
-        control: RunControl,
-    ) -> Result<O> {
+    async fn resume_from(&self, conversation: &mut Conversation, control: RunControl) -> Result<O> {
         conversation.check_owns_last_run()?;
         let state = conversation.last_run.take().ok_or(Error::NotFound)?;
         let published = match conversation.published {

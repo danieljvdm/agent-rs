@@ -167,8 +167,9 @@ impl Transport<RoleClient> for BoundedStdio {
             if core.changed.load(Ordering::Acquire) {
                 return Err(TransportError::NotSent("MCP catalog changed".into()));
             }
-            let mut bytes = serde_json::to_vec(&item)
-                .map_err(|error| TransportError::NotSent(format!("MCP request encoding failed: {error}")))?;
+            let mut bytes = serde_json::to_vec(&item).map_err(|error| {
+                TransportError::NotSent(format!("MCP request encoding failed: {error}"))
+            })?;
             if bytes.len() > core.options.max_message_bytes {
                 return Err(TransportError::NotSent(
                     "MCP request exceeds message limit".into(),

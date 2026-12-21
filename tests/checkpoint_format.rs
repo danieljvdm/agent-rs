@@ -208,3 +208,120 @@ async fn corrupt_or_foreign_data_is_a_storage_error() {
         }
     }
 }
+
+#[tokio::test]
+async fn difficult_decimals_and_temperature_round_trip_and_drive() {
+    let dir = TempDir::new().unwrap();
+    let db = SqliteStore::open(dir.path().join("decimals.sqlite"))
+        .await
+        .unwrap();
+    let agent = Agent::builder(
+        "temp-test",
+        Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
+            json!(1),
+        )])),
+    )
+    .config(ModelConfig::new("scripted").with_temperature(0.11))
+    .build()
+    .unwrap();
+    let input = json!(1.0000000000000007_f64);
+    let id = db
+        .accept(&agent, "c", "k", input.clone(), None)
+        .await
+        .unwrap();
+    let mut state = db.claim(id).await.unwrap();
+    assert_eq!(state.input, input);
+    agent
+        .drive(&mut state, &db, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(state.phase, Phase::Settled(Settlement::Completed(json!(1))));
+    let loaded = db.status(id).await.unwrap();
+    assert_eq!(loaded.input, input);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn null_final_output_round_trips_and_legacy_tool_turns_decode_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let db = SqliteStore::open(dir.path().join("null.sqlite"))
+        .await
+        .unwrap();
+    let agent = Agent::builder(
+        "null-test",
+        Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
+            serde_json::Value::Null,
+        )])),
+    )
+    .build()
+    .unwrap();
+    let id = db.accept(&agent, "c", "k", json!("q"), None).await.unwrap();
+    let mut state = db.claim(id).await.unwrap();
+    agent
+        .drive(&mut state, &db, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        Phase::Settled(Settlement::Completed(serde_json::Value::Null))
+    );
+    // Compare decoded RunState history, not re-encoded JSON.
+    let loaded = db.status(id).await.unwrap();
+    assert_eq!(state.history, loaded.history);
+    assert_eq!(db.history("c").await.unwrap(), state.history);
+    db.close().await.unwrap();
+
+    // A persisted tool turn with `"output": null` still decodes with `output: None`.
+    let tool_turn: ModelResponse = serde_json::from_str(
+        r#"{"output":null,"tools":[{"id":"c1","name":"t","arguments":{}}],"usage":{"input":1,"output":2}}"#,
+    )
+    .unwrap();
+    assert_eq!(tool_turn.output, None);
+    assert_eq!(tool_turn.tools.len(), 1);
+}
+
+#[tokio::test]
+async fn opening_foreign_or_unsupported_sqlite_file_leaves_it_untouched() {
+    let dir = TempDir::new().unwrap();
+    let foreign_path = dir.path().join("foreign.sqlite");
+    {
+        let conn = Connection::open(&foreign_path).unwrap();
+        conn.execute_batch("CREATE TABLE notes(body TEXT);")
+            .unwrap();
+    }
+    assert!(matches!(
+        SqliteStore::open(&foreign_path).await,
+        Err(Error::Incompatible(_))
+    ));
+    let conn = Connection::open(&foreign_path).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    let has_runs: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='runs')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((version, mode.as_str(), has_runs), (0, "delete", false));
+
+    // Unsupported schema version must also leave journal mode untouched.
+    let future_path = dir.path().join("future.sqlite");
+    {
+        let conn = Connection::open(&future_path).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+    }
+    assert!(matches!(
+        SqliteStore::open(&future_path).await,
+        Err(Error::Incompatible(_))
+    ));
+    let conn = Connection::open(&future_path).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}

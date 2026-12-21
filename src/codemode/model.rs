@@ -151,7 +151,10 @@ impl Model for ScriptModel {
                     .running
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if map.get(&self.run_id).is_some_and(|(id, _)| *id == self.attempt) {
+                if map
+                    .get(&self.run_id)
+                    .is_some_and(|(id, _)| *id == self.attempt)
+                {
                     map.remove(&self.run_id);
                 }
             }

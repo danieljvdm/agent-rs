@@ -288,14 +288,18 @@ pub struct ModelResponse {
     pub usage: TokenUsage,
 }
 impl Serialize for ModelResponse {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         // Preserve the existing wire layout for valid responses: final outputs (including
         // `Some(Value::Null)`) and tool turns both carry `"output"`, while an invalid empty
         // response (`output: None, tools: []`) omits `"output"` so it never aliases a valid
         // JSON `null` answer on round-trip.
         let include_output = self.output.is_some() || !self.tools.is_empty();
-        let mut state = serializer.serialize_struct("ModelResponse", if include_output { 3 } else { 2 })?;
+        let mut state =
+            serializer.serialize_struct("ModelResponse", if include_output { 3 } else { 2 })?;
         if include_output {
             state.serialize_field("output", &self.output)?;
         }
@@ -305,7 +309,9 @@ impl Serialize for ModelResponse {
     }
 }
 impl<'de> Deserialize<'de> for ModelResponse {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Wire {
             #[serde(default, deserialize_with = "deserialize_present_value")]

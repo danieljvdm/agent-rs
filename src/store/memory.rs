@@ -231,6 +231,16 @@ impl Checkpoint for MemoryStore {
         if state.history.len() < stored.history.len() {
             return Err(Error::input("history is append-only"));
         }
+        crate::types::check_phase_depth(&state.phase).map_err(Error::input)?;
+        if let Some(response) = &state.pending_response {
+            crate::types::check_response_depth(response).map_err(Error::input)?;
+        }
+        for op in &state.operations {
+            crate::types::check_operation_depth(op).map_err(Error::input)?;
+        }
+        for entry in &state.history[stored.history.len()..] {
+            crate::types::check_entry_depth(entry).map_err(Error::input)?;
+        }
         let revision = advance(state.revision, "revision")?;
         let mut appended = state.history[stored.history.len()..].to_vec();
         let children = changed_children(&stored.children, &state.children)?;

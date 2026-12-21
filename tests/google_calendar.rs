@@ -527,3 +527,70 @@ async fn approval_and_fresh_application_authorization_both_precede_network_write
         "the denied write must not have been dispatched"
     );
 }
+
+#[tokio::test]
+async fn error_page_on_http_200_is_not_completion_while_empty_final_page_succeeds() {
+    for bad in [
+        Reply::Json(200, json!({"error": {"code": 401, "message": "expired"}})),
+        Reply::Json(200, json!({})),
+        Reply::Json(200, json!([])),
+    ] {
+        let fixture = CalendarFixture::start(vec![]);
+        fixture.state.lock().unwrap().replies.push_back(bad);
+        assert!(matches!(read(&fixture.client()).await, Err(Error::Tool(_))));
+    }
+    let fixture = CalendarFixture::start(vec![]);
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .replies
+        .push_back(Reply::Json(200, json!({"kind": "calendar#events"})));
+    let day = complete(read(&fixture.client()).await.unwrap());
+    assert_eq!(day["meetings"], json!([]));
+}
+
+#[tokio::test]
+async fn edited_reminder_summary_is_rejected_and_legacy_events_still_reconcile() {
+    let fixture = CalendarFixture::start(vec![]);
+    let client = fixture.client();
+    let writer = client.tools().remove(1);
+    let receipt = complete(writer.execute(args(), context()).await.unwrap());
+    let cancel = CancellationToken::new();
+    assert_eq!(client.reminders(&cancel).await.unwrap().len(), 1);
+    // Tamper with the provider summary while leaving the recorded original title untouched.
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let event = state.reminders.values_mut().next().unwrap();
+        event["summary"] = json!("Tampered title");
+        assert_eq!(
+            event["extendedProperties"]["private"]["agentRsTitle"],
+            args()["title"]
+        );
+    }
+    assert!(
+        matches!(client.reminders(&cancel).await, Err(Error::Tool(_))),
+        "a reminder whose summary no longer matches agentRsTitle must fail closed"
+    );
+    assert!(matches!(
+        client.reconcile(&uncertain(&client), &cancel).await,
+        Err(Error::Tool(_))
+    ));
+    // Legacy events written before agentRsTitle was recorded still reconcile when summary matches.
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let event = state.reminders.values_mut().next().unwrap();
+        event["summary"] = args()["title"].clone();
+        event["extendedProperties"]["private"]
+            .as_object_mut()
+            .unwrap()
+            .remove("agentRsTitle");
+    }
+    let result = client
+        .reconcile(&uncertain(&client), &cancel)
+        .await
+        .unwrap()
+        .expect("expected reconciled reminder");
+    assert!(!result.is_error);
+    assert_eq!(result.value["event_id"], receipt["event_id"]);
+}

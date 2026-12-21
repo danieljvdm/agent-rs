@@ -62,7 +62,10 @@ impl<'a> Iterator for Sentences<'a> {
                 let end = offset + c.len_utf8();
                 if c == '\n'
                     || (matches!(c, '.' | '!' | '?')
-                        && self.rest[end..].chars().next().is_none_or(char::is_whitespace))
+                        && self.rest[end..]
+                            .chars()
+                            .next()
+                            .is_none_or(char::is_whitespace))
                 {
                     split = end;
                     break;

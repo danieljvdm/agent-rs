@@ -442,7 +442,22 @@ async fn a_lost_session_stops_the_host_and_recovery_keeps_mutations_unknown() {
     assert!(tool.cleaned.load(Ordering::SeqCst));
     // The failed store never reconnects and refuses another host.
     assert!(matches!(store.lease(), Err(Error::Storage(_))));
-    assert!(store.close().await.is_err());
+    let close_err = store.close().await.unwrap_err();
+    let mut chain = close_err.to_string();
+    let mut source = std::error::Error::source(&close_err);
+    while let Some(cause) = source {
+        chain.push_str(" | ");
+        chain.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    assert!(
+        chain.contains("PostgreSQL ownership session ended"),
+        "expected session-loss cause, got: {chain}"
+    );
+    assert!(
+        !chain.contains("worker failed") && !chain.contains("panicked"),
+        "worker must not panic on session loss: {chain}"
+    );
     let replacement = Arc::new(fixture.reopen().await);
     let mut host = Host::start(replacement.clone(), agent, options()).unwrap();
     let recovered = eventually(async || {

@@ -938,10 +938,96 @@ async fn children_commit_with_their_root(fixture: &impl Fixture) {
     fixture.close(store).await;
 }
 
+async fn precision_null_depth_ownership_and_key_order_idempotency(fixture: &impl Fixture) {
+    let store = fixture.open().await;
+    // Difficult decimal temperature survives persistence and binding checks across reopen.
+    let agent = Agent::builder(
+        "conformance-precision-v1",
+        Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
+            Value::Null,
+        )])),
+    )
+    .instructions("Be exact")
+    .config(ModelConfig::new("exact").with_temperature(0.11))
+    .build()
+    .unwrap();
+    // Different object key orders share the same idempotency identity, even with preserve_order.
+    let first_input: Value = serde_json::from_str(r#"{"x":1,"y":2}"#).unwrap();
+    let second_input: Value = serde_json::from_str(r#"{"y":2,"x":1}"#).unwrap();
+    let id = store
+        .accept(&agent, "precise", "key-order", first_input, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .accept(&agent, "precise", "key-order", second_input, None)
+            .await
+            .unwrap(),
+        id
+    );
+    // Rejecting an over-deep input leaves the idempotency key unused and accepts depth 64.
+    let nest = |depth: usize| {
+        let mut value = json!(0);
+        for _ in 0..depth {
+            value = json!([value]);
+        }
+        value
+    };
+    assert!(matches!(
+        store
+            .accept(&agent, "depth-c", "depth-key", nest(65), None)
+            .await,
+        Err(Error::Input(_))
+    ));
+    let deep_id = store
+        .accept(&agent, "depth-c", "depth-key", nest(64), None)
+        .await
+        .unwrap();
+    // Mutating conversation_id before commit is rejected and never leaks history elsewhere.
+    let mut state = store.claim(id).await.unwrap();
+    let mut forged = state.clone();
+    forged.conversation_id = "other-conversation".into();
+    forged.history.push(HistoryEntry::Input(json!("leaked")));
+    assert!(matches!(
+        store.commit(&mut forged).await,
+        Err(Error::Input(_))
+    ));
+    assert!(
+        store
+            .history("other-conversation")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Drive the null-answering run with temperature 0.11 after reopening the store.
+    let store = fixture.reopen(store).await;
+    assert_eq!(store.status(deep_id).await.unwrap().input, nest(64));
+    state = store.claim(id).await.unwrap();
+    agent
+        .drive(&mut state, store.as_ref(), RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        Phase::Settled(Settlement::Completed(Value::Null))
+    );
+    let store = fixture.reopen(store).await;
+    assert_eq!(
+        store.status(id).await.unwrap().phase,
+        Phase::Settled(Settlement::Completed(Value::Null))
+    );
+    fixture.close(store).await;
+}
+
 /// One test per scenario. Attributes after the fixture, such as `#[ignore]` for one that needs
 /// a server, apply to every test.
 macro_rules! conformance_tests {
     ($make:expr $(, #[$attr:meta])*) => {
+        #[tokio::test]
+        $(#[$attr])*
+        async fn precision_null_depth_ownership_and_key_order() {
+            precision_null_depth_ownership_and_key_order_idempotency(&$make).await;
+        }
         #[tokio::test]
         $(#[$attr])*
         async fn children_are_stored_with_their_root() {
