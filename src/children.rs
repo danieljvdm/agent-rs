@@ -160,15 +160,14 @@ pub(crate) fn exceeds(
     reserved_tools: u32,
 ) -> Option<StopReason> {
     let (budget, used) = (&parent.limits, &parent.usage);
-    let tokens = used.input_tokens.saturating_add(used.output_tokens);
-    let needed_tools = 1_u32
-        .saturating_add(limits.max_tool_calls)
-        .saturating_add(reserved_tools);
+    let used_tokens = u128::from(used.input_tokens) + u128::from(used.output_tokens);
+    let needed_tools = 1_u64 + u64::from(limits.max_tool_calls) + u64::from(reserved_tools);
+    let remaining_tools = u64::from(budget.max_tool_calls.saturating_sub(used.tool_calls));
     if limits.max_model_calls > budget.max_model_calls.saturating_sub(used.model_calls) {
         Some(StopReason::ModelCalls)
-    } else if needed_tools > budget.max_tool_calls.saturating_sub(used.tool_calls) {
+    } else if needed_tools > remaining_tools {
         Some(StopReason::ToolCalls)
-    } else if limits.max_tokens > budget.max_tokens.saturating_sub(tokens) {
+    } else if u128::from(limits.max_tokens) + used_tokens > u128::from(budget.max_tokens) {
         Some(StopReason::Tokens)
     } else if limits.active_budget_ms > budget.active_budget_ms.saturating_sub(used.active_ms) {
         Some(StopReason::ActiveBudget)

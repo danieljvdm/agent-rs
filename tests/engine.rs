@@ -1656,6 +1656,36 @@ fn nonfinite_temperature_is_rejected_at_build() {
 }
 
 #[tokio::test]
+async fn u32_max_tool_cap_exhausted_stops_at_max() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let tool = typed_tool::<u32, u32, _, _>(spec("echo"), move |v, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async move { Ok(ToolOutput::Complete(v)) }
+    });
+    let agent = agent(
+        Arc::new(ScriptedModel::new(vec![ModelResponse::tools(vec![call(
+            "c1",
+            "echo",
+            json!(1),
+        )])])),
+        vec![tool],
+        Limits::default().with_max_tool_calls(u32::MAX),
+    );
+    let mut run = state(&agent);
+    run.usage.tool_calls = u32::MAX;
+    agent
+        .drive(&mut run, &MemoryCheckpoint, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        run.phase,
+        Phase::Settled(Settlement::Stopped(StopReason::ToolCalls))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn dropped_in_memory_run_cancels_attempt_and_preserves_history_across_resume() {
     use tokio::sync::Notify;
 

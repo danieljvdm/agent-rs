@@ -1038,6 +1038,132 @@ async fn unlimited_parallel_tools_with_subagents_does_not_overflow() {
     );
 }
 
+#[tokio::test]
+async fn u32_max_tool_budget_refuses_overflowing_delegation_and_allows_exact_fit() {
+    let make_child = |max_tools: u32| {
+        Agent::builder(
+            "child",
+            Arc::new(ScriptedModel::new(vec![ModelResponse::final_output(
+                json!("child-ok"),
+            )])),
+        )
+        .limits(
+            Limits::default()
+                .with_max_model_calls(1)
+                .with_max_tool_calls(max_tools)
+                .with_max_tokens(100)
+                .with_active_budget(Duration::from_secs(10)),
+        )
+        .build()
+        .unwrap()
+    };
+    let tcall = |id: &str, name: &str| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: json!({}),
+    };
+    let sibling_calls = Arc::new(AtomicUsize::new(0));
+    let counter = sibling_calls.clone();
+    let ping = typed_tool::<Value, Value, _, _>(ToolSpec::new("ping", "1"), move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { Ok(ToolOutput::Complete(json!("pong"))) }
+    });
+
+    // 1. Parent and child both at u32::MAX (0 used): 1 + u32::MAX > u32::MAX must refuse cleanly.
+    let model = ScriptedModel::new(vec![
+        ModelResponse::tools(vec![tcall("d", "delegate")]),
+        ModelResponse::final_output(json!("done")),
+    ]);
+    let parent = Agent::builder("parent", Arc::new(model))
+        .subagents(
+            1,
+            [Subagent::new("delegate", "delegate", make_child(u32::MAX))],
+        )
+        .limits(Limits::default().with_max_tool_calls(u32::MAX))
+        .build()
+        .unwrap();
+    let mut state = parent.new_run("c", json!("q"), &[], None).unwrap();
+    parent
+        .drive(&mut state, &MemoryCheckpoint, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        Phase::Settled(Settlement::Completed(json!("done")))
+    );
+    assert!(state.children.is_empty());
+    assert_eq!(state.usage.tool_calls, 0);
+    let HistoryEntry::Exchange { results, .. } = &state.history[1] else {
+        panic!("expected refusal exchange");
+    };
+    assert!(results[0].is_error);
+    assert!(
+        results[0].value.to_string().contains("tool call limit"),
+        "{}",
+        results[0].value
+    );
+
+    // 2. Exact fit: parent u32::MAX, child u32::MAX - 1, 0 siblings -> 1 + (u32::MAX - 1) == u32::MAX.
+    let model = ScriptedModel::new(vec![
+        ModelResponse::tools(vec![tcall("d", "delegate")]),
+        ModelResponse::final_output(json!("done")),
+    ]);
+    let parent = Agent::builder("parent", Arc::new(model))
+        .subagents(
+            1,
+            [Subagent::new(
+                "delegate",
+                "delegate",
+                make_child(u32::MAX - 1),
+            )],
+        )
+        .limits(Limits::default().with_max_tool_calls(u32::MAX))
+        .build()
+        .unwrap();
+    let mut state = parent.new_run("c", json!("q"), &[], None).unwrap();
+    parent
+        .drive(&mut state, &MemoryCheckpoint, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        Phase::Settled(Settlement::Completed(json!("done")))
+    );
+    assert_eq!(state.children.len(), 1);
+    assert_eq!(state.usage.tool_calls, 1);
+
+    // 3. One sibling pushes exact-fit child over u32::MAX -> delegation refused, sibling runs.
+    let model = ScriptedModel::new(vec![
+        ModelResponse::tools(vec![tcall("d", "delegate"), tcall("p", "ping")]),
+        ModelResponse::final_output(json!("done")),
+    ]);
+    let parent = Agent::builder("parent", Arc::new(model))
+        .tool(ping)
+        .subagents(
+            1,
+            [Subagent::new(
+                "delegate",
+                "delegate",
+                make_child(u32::MAX - 1),
+            )],
+        )
+        .limits(Limits::default().with_max_tool_calls(u32::MAX))
+        .build()
+        .unwrap();
+    let mut state = parent.new_run("c", json!("q"), &[], None).unwrap();
+    parent
+        .drive(&mut state, &MemoryCheckpoint, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        Phase::Settled(Settlement::Completed(json!("done")))
+    );
+    assert!(state.children.is_empty());
+    assert_eq!(sibling_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.usage.tool_calls, 1);
+}
+
 #[cfg(feature = "sqlite")]
 mod durable {
     use super::*;

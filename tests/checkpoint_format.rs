@@ -324,6 +324,83 @@ async fn opening_foreign_or_unsupported_sqlite_file_leaves_it_untouched() {
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
     assert_eq!(mode, "delete");
+
+    // Version-0 DB holding only a view or a table named `sqlitex` (LIKE wildcard edge case)
+    // must be rejected read-only without changing journal mode or user_version.
+    for (name, ddl) in [
+        ("view_only.sqlite", "CREATE VIEW v AS SELECT 1;"),
+        ("sqlitex.sqlite", "CREATE TABLE sqlitex(id INTEGER);"),
+    ] {
+        let path = dir.path().join(name);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(ddl).unwrap();
+        }
+        assert!(
+            matches!(SqliteStore::open(&path).await, Err(Error::Incompatible(_))),
+            "{name}"
+        );
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!((version, mode.as_str()), (0, "delete"), "{name}");
+    }
+
+    // Version-2 lookalike with incompatible columns on core or optional tables must be
+    // rejected read-only before WAL or DDL.
+    let bad_core = dir.path().join("v2_lookalike_core.sqlite");
+    {
+        let conn = Connection::open(&bad_core).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs(x TEXT);
+             CREATE TABLE checkpoints(x TEXT);
+             CREATE TABLE history(x TEXT);
+             CREATE TABLE operations(x TEXT);
+             PRAGMA user_version=2;",
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        SqliteStore::open(&bad_core).await,
+        Err(Error::Incompatible(_))
+    ));
+    let conn = Connection::open(&bad_core).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    let has_steering: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='steering')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((mode.as_str(), has_steering), ("delete", false));
+
+    // Version-2 DB with valid core tables plus an incompatible optional table is rejected
+    // read-only before WAL.
+    let bad_optional = dir.path().join("v2_lookalike_optional.sqlite");
+    {
+        let store = SqliteStore::open(&bad_optional).await.unwrap();
+        store.close().await.unwrap();
+        let conn = Connection::open(&bad_optional).unwrap();
+        conn.pragma_update(None, "journal_mode", "delete").unwrap();
+        conn.execute_batch("DROP TABLE steering; CREATE TABLE steering(wrong TEXT);")
+            .unwrap();
+    }
+    assert!(matches!(
+        SqliteStore::open(&bad_optional).await,
+        Err(Error::Incompatible(_))
+    ));
+    let conn = Connection::open(&bad_optional).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
 }
 
 #[test]

@@ -237,6 +237,10 @@ impl<I, O> Agent<I, O> {
     /// Accepts `input` with the prior context collected in `prior`, which must come from this
     /// agent's [`prior_context`](Self::prior_context). Otherwise as [`new_run`](Self::new_run),
     /// except that a newest entry `prior` refused is left out without an error.
+    ///
+    /// Fails with [`Error::Input`] if `input` or any prior context entry nests JSON containers
+    /// deeper than 64 levels, ensuring persisted envelopes stay within `serde_json`'s recursion
+    /// limit.
     pub fn new_run_from(
         &self,
         conversation_id: impl Into<String>,
@@ -2770,26 +2774,21 @@ fn bounded_error(error: &Error, max: usize) -> String {
     truncate(&error.to_string(), max)
 }
 fn exhausted(state: &RunState, model: bool, tools: u32) -> Option<StopReason> {
-    if state
-        .usage
-        .active_ms
-        .saturating_add(state.limits.cleanup_timeout_ms)
-        >= state.limits.active_budget_ms
+    if u128::from(state.usage.active_ms) + u128::from(state.limits.cleanup_timeout_ms)
+        >= u128::from(state.limits.active_budget_ms)
     {
         return Some(StopReason::ActiveBudget);
     }
-    if state
-        .usage
-        .input_tokens
-        .saturating_add(state.usage.output_tokens)
-        >= state.limits.max_tokens
+    if u128::from(state.usage.input_tokens) + u128::from(state.usage.output_tokens)
+        >= u128::from(state.limits.max_tokens)
     {
         return Some(StopReason::Tokens);
     }
     if model && state.usage.model_calls >= state.limits.max_model_calls {
         return Some(StopReason::ModelCalls);
     }
-    if state.usage.tool_calls.saturating_add(tools) > state.limits.max_tool_calls {
+    if u64::from(state.usage.tool_calls) + u64::from(tools) > u64::from(state.limits.max_tool_calls)
+    {
         return Some(StopReason::ToolCalls);
     }
     None

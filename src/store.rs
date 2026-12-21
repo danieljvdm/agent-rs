@@ -185,6 +185,10 @@ pub trait DurableStore: Checkpoint {
     /// Durably accept a run with bounded prior context from the conversation's history. Offer
     /// that history, newest first, to the agent's [`prior_context`](Agent::prior_context) and
     /// accept with [`Agent::new_run_from`], so every store retains the same context.
+    ///
+    /// Rejects `input` values (and prior context entries) nested deeper than 64 JSON container
+    /// levels with [`Error::Input`], ensuring persisted envelopes always fit within `serde_json`'s
+    /// recursion limit.
     async fn accept(
         &self,
         agent: &Agent,

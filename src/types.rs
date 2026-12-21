@@ -871,7 +871,8 @@ impl RunState {
     ///
     /// Fails with [`Error::NotWaiting`] unless `resolution` matches what that operation waits
     /// for, and with [`Error::Input`] for an input reply or reconciled value larger than
-    /// `max_tool_output_bytes` or a reconciliation for another call.
+    /// `max_tool_output_bytes`, nested deeper than 64 JSON container levels, or targeting another
+    /// call.
     pub fn resolve(&mut self, call_id: &str, resolution: Resolution) -> Result<()> {
         let settled = self.is_terminal();
         let max_bytes = self.limits.max_tool_output_bytes;
