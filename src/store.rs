@@ -266,3 +266,60 @@ pub(crate) fn advance(value: u64, name: &str) -> Result<u64> {
         .filter(|value| *value <= i64::MAX as u64)
         .ok_or_else(|| Error::storage(format!("{name} exhausted")))
 }
+
+/// Checks whether a stored JSON string equals `value`, independent of object key order even when
+/// a downstream crate enables `serde_json/preserve_order`. Uses exact byte equality as a fast path.
+#[cfg_attr(
+    not(any(feature = "sqlite", feature = "postgres")),
+    allow(dead_code)
+)]
+pub(crate) fn json_matches(stored: &str, value: &Value) -> Result<bool> {
+    if stored == serde_json::to_string(value).map_err(Error::storage)? {
+        return Ok(true);
+    }
+    let decoded: Value = serde_json::from_str(stored).map_err(Error::storage)?;
+    Ok(decoded == *value)
+}
+
+/// Checks whether two encoded JSON strings represent equal JSON values, independent of object
+/// key order. Uses exact byte equality as a fast path.
+pub(crate) fn json_str_eq(a: &str, b: &str) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let a: Value = serde_json::from_str(a).map_err(Error::storage)?;
+    let b: Value = serde_json::from_str(b).map_err(Error::storage)?;
+    Ok(a == b)
+}
+
+/// Serializes `value` with object keys sorted lexicographically, matching `serde_json`'s default
+/// output byte-for-byte even when `serde_json/preserve_order` is unified into the build.
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+pub(crate) fn canonical_json(value: &Value) -> std::result::Result<String, serde_json::Error> {
+    struct Canonical<'a>(&'a Value);
+    impl serde::Serialize for Canonical<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            use serde::ser::{SerializeMap, SerializeSeq};
+            match self.0 {
+                Value::Array(items) => {
+                    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                    for item in items {
+                        seq.serialize_element(&Canonical(item))?;
+                    }
+                    seq.end()
+                }
+                Value::Object(map) => {
+                    let mut entries: Vec<_> = map.iter().collect();
+                    entries.sort_unstable_by_key(|(a, _)| *a);
+                    let mut out = serializer.serialize_map(Some(entries.len()))?;
+                    for (k, v) in entries {
+                        out.serialize_entry(k, &Canonical(v))?;
+                    }
+                    out.end()
+                }
+                other => other.serialize(serializer),
+            }
+        }
+    }
+    serde_json::to_string(&Canonical(value))
+}

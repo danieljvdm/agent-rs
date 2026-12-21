@@ -34,8 +34,9 @@ struct Inner {
 }
 struct Run {
     state: RunState,
-    /// Encoded input and binding plus expiry, compared on idempotent acceptance.
-    acceptance: (String, String, Option<u64>),
+    /// Input, binding and expiry, compared by value on idempotent acceptance so object key order
+    /// never changes idempotency even under `serde_json/preserve_order`.
+    acceptance: (Value, Value, Option<u64>),
     wake_at: Option<u64>,
     last_error: Option<String>,
     operations: Vec<Operation>,
@@ -49,9 +50,6 @@ struct Steered {
     applied: Option<u64>,
 }
 
-fn encode(value: &impl serde::Serialize) -> Result<String> {
-    serde_json::to_string(value).map_err(Error::storage)
-}
 /// The history each child whose revision advanced appended, by its index in `new`. A child
 /// unknown to `stored` was admitted, and all of its history is new.
 type ChildHistory = Vec<(usize, Vec<HistoryEntry>)>;
@@ -62,6 +60,9 @@ fn changed_children(stored: &[AttachedChild], new: &[AttachedChild]) -> Result<C
             None => 0,
             Some(old) if old.state.id != child.state.id => {
                 return Err(Error::input("children are retained in admission order"));
+            }
+            Some(old) if old.state.conversation_id != child.state.conversation_id => {
+                return Err(Error::input("child conversation is immutable"));
             }
             Some(old) if old.state.revision == child.state.revision => continue,
             Some(old) => old.state.history.len(),
@@ -115,10 +116,13 @@ impl Inner {
         expires_at_ms: Option<u64>,
     ) -> Result<(RunId, bool)> {
         check_acceptance(conversation, key, expires_at_ms)?;
-        let acceptance = (encode(&input)?, encode(agent.binding())?, expires_at_ms);
         let identity = (conversation.to_owned(), key.to_owned());
         if let Some(id) = self.keys.get(&identity) {
-            return if self.runs[id].acceptance == acceptance {
+            let existing = &self.runs[id].acceptance;
+            return if existing.0 == input
+                && existing.1 == *agent.binding()
+                && existing.2 == expires_at_ms
+            {
                 Ok((*id, false))
             } else {
                 Err(Error::IdempotencyConflict)
@@ -139,6 +143,7 @@ impl Inner {
                 break;
             }
         }
+        let acceptance = (input.clone(), agent.binding().clone(), expires_at_ms);
         let state = agent.new_run_from(conversation, input, prior, expires_at_ms)?;
         let id = state.id;
         let history = state.history.clone();
@@ -219,6 +224,9 @@ impl Checkpoint for MemoryStore {
             || stored.revision != state.revision
         {
             return Err(Error::Stale);
+        }
+        if stored.conversation_id != state.conversation_id {
+            return Err(Error::input("run conversation is immutable"));
         }
         if state.history.len() < stored.history.len() {
             return Err(Error::input("history is append-only"));

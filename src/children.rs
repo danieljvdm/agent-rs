@@ -234,11 +234,15 @@ pub(crate) fn settle(parent: &mut RunState, index: usize, map: ResultMapper) -> 
     let (value, is_error, output_bytes) = match child.result::<Value>() {
         Ok(result) => {
             let (value, is_error) = map(result);
-            let bytes = encoded_len(&value);
-            if bytes <= max_bytes {
-                (value, is_error, bytes)
+            if let Err(message) = crate::types::check_json_depth(&value) {
+                error_result(message)
             } else {
-                error_result("child result exceeds the tool output limit")
+                let bytes = encoded_len(&value);
+                if bytes <= max_bytes {
+                    (value, is_error, bytes)
+                } else {
+                    error_result("child result exceeds the tool output limit")
+                }
             }
         }
         Err(error) => error_result(&error.to_string()),

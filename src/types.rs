@@ -9,6 +9,83 @@ use std::{
 use uuid::Uuid;
 /// The [`RunState::version`] this build writes and accepts.
 pub(crate) const STATE_VERSION: u32 = 1;
+/// Maximum JSON container nesting depth accepted in inputs, outputs, tool results, and bindings.
+/// Keeps persisted envelopes (history entries, operations, progress, children) well within
+/// `serde_json`'s 128-level recursion limit so everything accepted can always be read back.
+pub(crate) const MAX_JSON_DEPTH: usize = 64;
+
+/// Rejects JSON values nested deeper than [`MAX_JSON_DEPTH`] without allocating.
+/// Recursion is strictly bounded to [`MAX_JSON_DEPTH`] frames.
+pub(crate) fn check_json_depth(value: &Value) -> std::result::Result<(), &'static str> {
+    fn check(value: &Value, depth: usize) -> std::result::Result<(), &'static str> {
+        match value {
+            Value::Array(items) => {
+                let next = depth + 1;
+                if next > MAX_JSON_DEPTH {
+                    return Err("JSON value exceeds maximum nesting depth");
+                }
+                for item in items {
+                    check(item, next)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => {
+                let next = depth + 1;
+                if next > MAX_JSON_DEPTH {
+                    return Err("JSON value exceeds maximum nesting depth");
+                }
+                for item in map.values() {
+                    check(item, next)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    check(value, 0)
+}
+
+pub(crate) fn check_entry_depth(entry: &HistoryEntry) -> std::result::Result<(), &'static str> {
+    match entry {
+        HistoryEntry::Input(value) => check_json_depth(value),
+        HistoryEntry::Steering { .. } | HistoryEntry::Compaction { .. } => Ok(()),
+        HistoryEntry::Exchange { response, results } => {
+            check_response_depth(response)?;
+            for result in results {
+                check_json_depth(&result.value)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn check_response_depth(
+    response: &ModelResponse,
+) -> std::result::Result<(), &'static str> {
+    if let Some(output) = &response.output {
+        check_json_depth(output)?;
+    }
+    for call in &response.tools {
+        check_json_depth(&call.arguments)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_operation_depth(op: &Operation) -> std::result::Result<(), &'static str> {
+    check_json_depth(&op.call.arguments)?;
+    check_json_depth(&op.spec.input_schema)?;
+    if let OperationStatus::Complete(result) = &op.status {
+        check_json_depth(&result.value)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_phase_depth(phase: &Phase) -> std::result::Result<(), &'static str> {
+    if let Phase::Settled(Settlement::Completed(value)) = phase {
+        check_json_depth(value)?;
+    }
+    Ok(())
+}
 /// Identifies a run: a random UUID assigned when the run is accepted.
 pub type RunId = Uuid;
 /// Bounds on one run, set with [`AgentBuilder::limits`](crate::AgentBuilder::limits). Start from
@@ -198,7 +275,7 @@ pub struct ToolCall {
 /// # use agent_rs::{ModelResponse, TokenUsage};
 /// let response = ModelResponse::final_output(json!("done")).with_usage(TokenUsage::new(12, 3));
 /// ```
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ModelResponse {
     /// The run's output, checked against the agent's output type, or `None` for a tool turn.
@@ -208,6 +285,51 @@ pub struct ModelResponse {
     pub tools: Vec<ToolCall>,
     /// What the turn consumed. Defaults to zero.
     pub usage: TokenUsage,
+}
+impl Serialize for ModelResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Preserve the existing wire layout for valid responses: final outputs (including
+        // `Some(Value::Null)`) and tool turns both carry `"output"`, while an invalid empty
+        // response (`output: None, tools: []`) omits `"output"` so it never aliases a valid
+        // JSON `null` answer on round-trip.
+        let include_output = self.output.is_some() || !self.tools.is_empty();
+        let mut state = serializer.serialize_struct("ModelResponse", if include_output { 3 } else { 2 })?;
+        if include_output {
+            state.serialize_field("output", &self.output)?;
+        }
+        state.serialize_field("tools", &self.tools)?;
+        state.serialize_field("usage", &self.usage)?;
+        state.end()
+    }
+}
+impl<'de> Deserialize<'de> for ModelResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default, deserialize_with = "deserialize_present_value")]
+            output: Option<Value>,
+            tools: Vec<ToolCall>,
+            usage: TokenUsage,
+        }
+        fn deserialize_present_value<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Option<Value>, D::Error> {
+            Value::deserialize(deserializer).map(Some)
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let output = match wire.output {
+            // A tool turn's `"output": null` means no final output; an empty-tool final turn's
+            // explicit `"output": null` is a valid JSON null answer.
+            Some(Value::Null) if !wire.tools.is_empty() => None,
+            other => other,
+        };
+        Ok(Self {
+            output,
+            tools: wire.tools,
+            usage: wire.usage,
+        })
+    }
 }
 impl ModelResponse {
     /// A final response that settles the run with `value`.
@@ -696,6 +818,7 @@ impl RunState {
             (OperationStatus::Waiting(WaitRequest::Input { .. }), Resolution::Input(value))
                 if !settled =>
             {
+                check_json_depth(&value).map_err(Error::input)?;
                 if encoded_len(&value) > max_bytes {
                     return Err(Error::input("input reply exceeds byte limit"));
                 }
@@ -706,6 +829,7 @@ impl RunState {
                 })
             }
             (OperationStatus::Unknown { .. }, Resolution::Reconcile(result)) => {
+                check_json_depth(&result.value).map_err(Error::input)?;
                 if result.call_id != call_id || encoded_len(&result.value) > max_bytes {
                     return Err(Error::input(
                         "reconciliation result identity or size is invalid",

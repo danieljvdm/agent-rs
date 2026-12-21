@@ -365,7 +365,7 @@ impl McpClient {
             .as_ref()
             .map(|schema| compile_schema(&Value::Object((**schema).clone())))
             .transpose()?;
-        let version = serde_json::to_string(&json!({
+        let version = crate::store::canonical_json(&json!({
             "adapter": "mcp-stdio-v1", "server": self.identity,
             "negotiated": self.server_info, "tool": definition,
         }))

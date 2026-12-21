@@ -21,7 +21,10 @@
 mod children;
 use crate::steering::Boundary;
 use crate::store;
-use crate::types::STATE_VERSION;
+use crate::types::{
+    STATE_VERSION, check_entry_depth, check_operation_depth, check_phase_depth,
+    check_response_depth,
+};
 use crate::{
     Agent, Checkpoint, CheckpointPosition, DurableStore, Error, HistoryEntry, HostSlot,
     ModelResponse, Operation, Phase, PriorContext, Result, RunId, RunState, RunUpdate, StoreLease,
@@ -257,6 +260,16 @@ impl Delta {
         wake_now: bool,
         steering: Boundary,
     ) -> Result<Self> {
+        check_phase_depth(&state.phase).map_err(Error::input)?;
+        if let Some(response) = &state.pending_response {
+            check_response_depth(response).map_err(Error::input)?;
+        }
+        for op in &state.operations {
+            check_operation_depth(op).map_err(Error::input)?;
+        }
+        for entry in &state.history[history_from..] {
+            check_entry_depth(entry).map_err(Error::input)?;
+        }
         Ok(Self {
             id: state.id.to_string(),
             conversation: state.conversation_id.clone(),
@@ -403,27 +416,54 @@ impl Database {
         if let Some(key) = &options.key {
             apply_key(&connection, key)?;
         }
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
+        // Inspect version and schema ownership read-only before any persistent PRAGMA or DDL,
+        // so opening a foreign database or unsupported schema leaves the file and its journal
+        // mode untouched.
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(if options.key.is_some() {
                 first_keyed_read
             } else {
                 Error::storage
             })?;
+        if version != 0 && version != STORAGE_VERSION {
+            return Err(Error::incompatible(format!(
+                "SQLite schema version {version}"
+            )));
+        }
+        let tables: std::collections::HashSet<String> = {
+            let mut stmt = connection
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+                .map_err(Error::storage)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(Error::storage)?;
+            rows.collect::<rusqlite::Result<_>>()
+                .map_err(Error::storage)?
+        };
+        if version == 0 {
+            if !tables.is_empty() {
+                return Err(Error::incompatible(
+                    "SQLite database holds tables this store did not create",
+                ));
+            }
+        } else if !["runs", "checkpoints", "history", "operations"]
+            .iter()
+            .all(|table| tables.contains(*table))
+        {
+            return Err(Error::incompatible(
+                "SQLite database schema does not match agent-rs",
+            ));
+        }
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .map_err(Error::storage)?;
         connection
             .pragma_update(None, "synchronous", "FULL")
             .map_err(Error::storage)?;
         connection
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(Error::storage)?;
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(Error::storage)?;
-        if version != 0 && version != STORAGE_VERSION {
-            return Err(Error::incompatible(format!(
-                "SQLite schema version {version}"
-            )));
-        }
         connection
             .execute_batch(
                 "BEGIN IMMEDIATE;
@@ -614,19 +654,22 @@ fn write_delta(
 ) -> Result<Written> {
     // The one read main makes here. Only a dispatch or completion commit also asks, in the same
     // statement, whether steering is queued; `CASE` leaves every other commit's work unchanged.
-    let (stored, steered): (i64, bool) = tx
+    let (stored_conversation, stored, steered): (String, i64, bool) = tx
         .prepare_cached(
-            "SELECT history_len, CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM steering
+            "SELECT conversation, history_len, CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM steering
                 WHERE run_id=?1 AND applied_revision IS NULL) ELSE 0 END
             FROM checkpoints WHERE run_id=?1",
         )
         .map_err(Error::storage)?
         .query_row(params![delta.id, delta.steering != Boundary::None], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()
         .map_err(Error::storage)?
         .ok_or(Error::NotFound)?;
+    if stored_conversation != delta.conversation {
+        return Err(Error::input("run conversation is immutable"));
+    }
     let stored = usize::try_from(stored).map_err(Error::storage)?;
     let (expected, allow_settled) = match fence {
         Fence::Commit(position) => (position, false),
@@ -676,7 +719,7 @@ fn write_delta(
     }
     let new = &delta.history[stored - delta.history_from..];
     let mut writes = 1
-        + insert_history(tx, &delta.id, &delta.conversation, stored, new)?
+        + insert_history(tx, &delta.id, &stored_conversation, stored, new)?
         + upsert_operations(tx, &delta.id, &delta.operations)?;
     if !delta.children.is_empty() {
         match children::write(tx, &delta.id, &delta.children)? {
@@ -684,7 +727,7 @@ fn write_delta(
             None => return Ok(Written::NeedChildren),
         }
     }
-    let (applied_writes, applied) = steering_queue::apply(tx, delta, queued)?;
+    let (applied_writes, applied) = steering_queue::apply(tx, delta, &stored_conversation, queued)?;
     writes += applied_writes;
     Ok(Written::Done { writes, applied })
 }
@@ -728,9 +771,9 @@ fn accept_in(
         .optional()
         .map_err(Error::storage)?;
     if let Some((id, old_input, old_binding, old_expiry)) = existing {
-        if old_input != encode(&input)?
+        if !store::json_matches(&old_input, &input)?
             || old_expiry != sql_time(expires_at_ms)
-            || old_binding != encode(agent.binding())?
+            || !store::json_matches(&old_binding, agent.binding())?
         {
             return Err(Error::IdempotencyConflict);
         }

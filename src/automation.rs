@@ -471,7 +471,7 @@ pub(crate) fn fire(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(encode(agent.binding())?),
         };
-        if *binding != automation.binding {
+        if !crate::store::json_str_eq(binding, &automation.binding)? {
             let error = format!(
                 "agent {} changed its binding; update the automation to adopt it",
                 automation.agent_id
@@ -581,7 +581,7 @@ pub(crate) fn same_creation(
     existing.state != AutomationState::Deleted
         && existing.agent_id == created.agent_id
         && existing.schedule == created.schedule
-        && existing_binding == binding
+        && crate::store::json_str_eq(existing_binding, binding).unwrap_or(false)
 }
 /// Bounds of a page request.
 pub(crate) fn check_page(limit: usize, after: u64) -> Result<()> {

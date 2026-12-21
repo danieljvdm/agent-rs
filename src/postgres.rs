@@ -33,7 +33,10 @@
 //! regardless. JSON is stored as text,
 //! byte for byte; discovery reads the stored `wake_at` and `recover` columns, never JSON.
 use crate::store;
-use crate::types::STATE_VERSION;
+use crate::types::{
+    STATE_VERSION, check_entry_depth, check_json_depth, check_operation_depth, check_phase_depth,
+    check_response_depth,
+};
 use crate::{
     Agent, AttachedChild, Checkpoint, CheckpointPosition, DurableStore, Error, ErrorDetail,
     HistoryEntry, HostSlot, ModelResponse, Operation, ParentRun, Phase, PriorContext, Result,
@@ -291,6 +294,7 @@ struct Progress {
 /// Everything one write sends, encoded from a borrow of the caller's state.
 struct Delta {
     id: String,
+    conversation: String,
     revision: i64,
     progress: String,
     settled: bool,
@@ -312,8 +316,19 @@ impl Delta {
         history_from: usize,
         wake_now: bool,
     ) -> Result<Self> {
+        check_phase_depth(&state.phase).map_err(Error::input)?;
+        if let Some(response) = &state.pending_response {
+            check_response_depth(response).map_err(Error::input)?;
+        }
+        for op in &state.operations {
+            check_operation_depth(op).map_err(Error::input)?;
+        }
+        for entry in &state.history[history_from..] {
+            check_entry_depth(entry).map_err(Error::input)?;
+        }
         Ok(Self {
             id: state.id.to_string(),
+            conversation: state.conversation_id.clone(),
             revision: int(revision)?,
             progress: encode(&ProgressRef::of(state))?,
             settled: state.is_terminal(),
@@ -389,6 +404,16 @@ impl Children {
                 .map(|(_, len)| len)
                 .filter(|len| *len <= child.history.len())
                 .unwrap_or(0);
+            check_phase_depth(&child.phase).map_err(Error::input)?;
+            if let Some(response) = &child.pending_response {
+                check_response_depth(response).map_err(Error::input)?;
+            }
+            for op in &child.operations {
+                check_operation_depth(op).map_err(Error::input)?;
+            }
+            for entry in &child.history[from..] {
+                check_entry_depth(entry).map_err(Error::input)?;
+            }
             let position = int(out.ids.len() as u64 + 1)?;
             out.ids.push(child.id.to_string());
             out.ordinals.push(int(ordinal as u64)?);
@@ -399,6 +424,10 @@ impl Children {
             out.history_lens.push(int(child.history.len() as u64)?);
             out.history_froms.push(int(from as u64)?);
             let whole = known.is_none();
+            if whole {
+                check_json_depth(&child.binding).map_err(Error::input)?;
+                check_json_depth(&child.input).map_err(Error::input)?;
+            }
             out.agent_ids.push(whole.then(|| child.agent_id.clone()));
             out.bindings
                 .push(whole.then(|| encode(&child.binding)).transpose()?);
@@ -594,6 +623,7 @@ WITH cp AS (
         last_error = CASE WHEN $10::bool THEN NULL ELSE last_error END
     WHERE run_id = $1::text AND generation = $2::int8 AND revision = $3::int8
         AND ($11::bool OR NOT settled) AND history_len BETWEEN $12::int8 AND $5::int8
+        AND conversation = $16::text
     RETURNING run_seq, conversation),
 h AS (
     INSERT INTO $schema.history (run_id, ordinal, conversation, run_seq, entry)
@@ -610,35 +640,28 @@ op AS (
         WHERE o.operation <> excluded.operation
     RETURNING 1)
 SELECT (SELECT count(*) FROM cp), (SELECT count(*) FROM h), (SELECT count(*) FROM op)";
-/// `WRITE` for a delta that changed children: the root's parts are the same, and its fence also
-/// requires every child sent to match how it was encoded. `d` pairs each child sent with its
-/// stored progress row, read from the statement's snapshot: a child with no row is admitted if
-/// its acceptance was sent and its history sent whole; a child whose stored revision equals the
-/// one sent is unchanged and skipped; any other must have a stored history length between its
-/// first entry sent and its new length. Children are written only through the fenced row, so a
-/// refused fence writes no child either. An admitted child gets its acceptance as a `runs` row
-/// and its progress row; a changed child gets its progress updated; both append their new
-/// history and upsert their operations, which first appear at the root's new revision. A
-/// child's history rows carry its root's acceptance sequence: its conversation holds only it.
-/// The last two columns classify children for a refusal: those whose stored history is longer
-/// than the one sent, and every child that does not match.
 const WRITE_CHILDREN: &str = "
 WITH d AS (
-    SELECT t.k, t.id, t.ordinal, t.call_id, t.conversation, t.revision, t.progress,
+    SELECT t.k, t.id, t.ordinal, t.call_id,
+        COALESCE(sr.conversation, t.conversation) AS conversation,
+        t.revision, t.progress,
         t.history_len, t.agent_id, t.binding, t.input, t.limits, t.expires_at,
         s.child_id IS NULL AS fresh,
         s.child_id IS NULL OR s.revision <> t.revision AS changed,
         CASE WHEN s.child_id IS NULL THEN t.binding IS NOT NULL AND t.history_from = 0
+            WHEN sr.conversation <> t.conversation THEN false
             WHEN s.revision = t.revision THEN true
             ELSE s.history_len BETWEEN t.history_from AND t.history_len END AS ok,
+        s.child_id IS NOT NULL AND sr.conversation <> t.conversation AS moved,
         s.child_id IS NOT NULL AND s.revision <> t.revision AND s.history_len > t.history_len
             AS shrunk
-    FROM UNNEST($16::text[], $17::int8[], $18::text[], $19::text[], $20::int8[], $21::text[],
-            $22::int8[], $23::int8[], $24::text[], $25::text[], $26::text[], $27::text[],
-            $28::int8[])
+    FROM UNNEST($17::text[], $18::int8[], $19::text[], $20::text[], $21::int8[], $22::text[],
+            $23::int8[], $24::int8[], $25::text[], $26::text[], $27::text[], $28::text[],
+            $29::int8[])
         WITH ORDINALITY AS t(id, ordinal, call_id, conversation, revision, progress,
             history_len, history_from, agent_id, binding, input, limits, expires_at, k)
-    LEFT JOIN $schema.children s ON s.child_id = t.id AND s.root_id = $1::text),
+    LEFT JOIN $schema.children s ON s.child_id = t.id AND s.root_id = $1::text
+    LEFT JOIN $schema.runs sr ON sr.id = s.child_id),
 cp AS (
     UPDATE $schema.checkpoints
     SET revision = $4::int8, history_len = $5::int8, progress = $6::text, settled = $7::bool,
@@ -646,6 +669,7 @@ cp AS (
         last_error = CASE WHEN $10::bool THEN NULL ELSE last_error END
     WHERE run_id = $1::text AND generation = $2::int8 AND revision = $3::int8
         AND ($11::bool OR NOT settled) AND history_len BETWEEN $12::int8 AND $5::int8
+        AND conversation = $16::text
         AND NOT EXISTS (SELECT 1 FROM d WHERE d.ok IS NOT TRUE)
     RETURNING run_seq, conversation),
 h AS (
@@ -665,7 +689,7 @@ op AS (
 cr AS (
     INSERT INTO $schema.runs (id, conversation, idempotency_key, version, agent_id, binding,
         input, limits, expires_at, prior_context)
-    SELECT d.id, d.conversation, d.call_id, $29::int4, d.agent_id, d.binding, d.input,
+    SELECT d.id, d.conversation, d.call_id, $30::int4, d.agent_id, d.binding, d.input,
         d.limits, d.expires_at, '[]'
     FROM cp, d WHERE d.fresh
     RETURNING 1),
@@ -683,7 +707,7 @@ cu AS (
 ch AS (
     INSERT INTO $schema.history (run_id, ordinal, conversation, run_seq, entry)
     SELECT d.id, e.ordinal, d.conversation, cp.run_seq, e.entry
-    FROM cp CROSS JOIN UNNEST($30::int8[], $31::int8[], $32::text[]) AS e(k, ordinal, entry)
+    FROM cp CROSS JOIN UNNEST($31::int8[], $32::int8[], $33::text[]) AS e(k, ordinal, entry)
         JOIN d ON d.k = e.k
     WHERE d.changed
     ON CONFLICT (run_id, ordinal) DO NOTHING
@@ -692,7 +716,7 @@ co AS (
     INSERT INTO $schema.operations AS o (run_id, call_id, first_revision, batch_index,
         operation)
     SELECT d.id, e.call_id, $4::int8, e.i, e.operation
-    FROM cp CROSS JOIN UNNEST($33::int8[], $34::text[], $35::text[])
+    FROM cp CROSS JOIN UNNEST($34::int8[], $35::text[], $36::text[])
             WITH ORDINALITY AS e(k, call_id, operation, i)
         JOIN d ON d.k = e.k
     WHERE d.changed
@@ -703,10 +727,11 @@ SELECT (SELECT count(*) FROM cp), (SELECT count(*) FROM h), (SELECT count(*) FRO
     (SELECT count(*) FROM cr) + (SELECT count(*) FROM cc) + (SELECT count(*) FROM cu)
         + (SELECT count(*) FROM ch) + (SELECT count(*) FROM co),
     (SELECT count(*) FROM d WHERE d.shrunk),
-    (SELECT count(*) FROM d WHERE d.ok IS NOT TRUE)";
+    (SELECT count(*) FROM d WHERE d.ok IS NOT TRUE),
+    (SELECT count(*) FROM d WHERE d.moved)";
 /// Why a write was refused; read only after a refusal.
 const INSPECT: &str = "
-SELECT generation, revision, settled, history_len FROM $schema.checkpoints
+SELECT generation, revision, settled, history_len, conversation FROM $schema.checkpoints
 WHERE run_id = $1::text";
 const DUE: &str = "
 SELECT run_id FROM $schema.checkpoints WHERE wake_at <= $1::int8
@@ -1041,9 +1066,9 @@ async fn accept_on(
     let row = db.query_one(&db.sql.find, &[&conversation, &key]).await?;
     if let Some(id) = get::<Option<&str>>(&row, 0)? {
         let (old_input, old_binding): (&str, &str) = (get(&row, 1)?, get(&row, 2)?);
-        if old_input != encode(&input)?
+        if !store::json_matches(old_input, &input)?
             || get::<Option<i64>>(&row, 3)? != sql_time(expires_at_ms)
-            || old_binding != encode(agent.binding())?
+            || !store::json_matches(old_binding, agent.binding())?
         {
             return Err(Error::IdempotencyConflict);
         }
@@ -1111,7 +1136,7 @@ async fn write_delta(
 ) -> Result<Written> {
     let (generation, revision) = (int(expected.generation)?, int(expected.revision)?);
     let clear_error = clear_error || delta.settled;
-    let root: [&(dyn ToSql + Sync); 15] = [
+    let root: [&(dyn ToSql + Sync); 16] = [
         &delta.id,
         &generation,
         &revision,
@@ -1127,6 +1152,7 @@ async fn write_delta(
         &delta.history,
         &delta.call_ids,
         &delta.operations,
+        &delta.conversation,
     ];
     // A write that changed no child sends the plain statement, unchanged by children.
     let children = &delta.children;
@@ -1162,10 +1188,10 @@ async fn write_delta(
     let (checkpoints, history, operations): (i64, i64, i64) =
         (get(&row, 0)?, get(&row, 1)?, get(&row, 2)?);
     // Children's rows written, children with a longer stored history, children that differ.
-    let (child_writes, shrunk, mismatched): (i64, i64, i64) = if children.is_empty() {
-        (0, 0, 0)
+    let (child_writes, shrunk, mismatched, moved): (i64, i64, i64, i64) = if children.is_empty() {
+        (0, 0, 0, 0)
     } else {
-        (get(&row, 3)?, get(&row, 4)?, get(&row, 5)?)
+        (get(&row, 3)?, get(&row, 4)?, get(&row, 5)?, get(&row, 6)?)
     };
     if checkpoints == 1 {
         let writes = 1 + uint(history)? + uint(operations)? + uint(child_writes)?;
@@ -1177,8 +1203,22 @@ async fn write_delta(
         .query_opt(&db.sql.inspect, &[&delta.id])
         .await?
         .ok_or(Error::NotFound)?;
-    let (stored_generation, stored_revision, settled, stored): (i64, i64, bool, i64) =
-        (get(&row, 0)?, get(&row, 1)?, get(&row, 2)?, get(&row, 3)?);
+    let (stored_generation, stored_revision, settled, stored, stored_conversation): (
+        i64,
+        i64,
+        bool,
+        i64,
+        String,
+    ) = (
+        get(&row, 0)?,
+        get(&row, 1)?,
+        get(&row, 2)?,
+        get(&row, 3)?,
+        get(&row, 4)?,
+    );
+    if stored_conversation != delta.conversation {
+        return Err(Error::input("run conversation is immutable"));
+    }
     if stored_generation != generation || stored_revision != revision || settled && !allow_settled {
         return Err(Error::Stale);
     }
@@ -1191,6 +1231,9 @@ async fn write_delta(
         ));
     }
     // The run itself matched, so its children refused the write.
+    if moved > 0 {
+        return Err(Error::input("child conversation is immutable"));
+    }
     if shrunk > 0 {
         return Err(Error::input("history is append-only"));
     }
