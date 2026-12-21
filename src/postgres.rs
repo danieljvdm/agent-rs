@@ -1713,8 +1713,8 @@ impl Checkpoint for PostgresStore {
     /// operations, encoded here from a borrow, and for each child whose revision advanced its
     /// progress, new history and operations (with its acceptance when it was just admitted).
     /// The stored acceptance is never compared or rewritten.
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
-        let fence = CheckpointPosition::from(&*state);
+    async fn commit(&self, state: &RunState) -> Result<crate::CommitOutcome> {
+        let fence = CheckpointPosition::from(state);
         let revision = store::advance(state.revision, "revision")?;
         let mut from = self.hinted(state);
         let mut resent_children = false;
@@ -1753,13 +1753,12 @@ impl Checkpoint for PostgresStore {
             }
             return Err(failed);
         }
-        state.revision = revision;
         let settled = state.is_terminal();
         self.hint(state.id, (!settled).then_some(state.history.len()));
         if !state.children.is_empty() {
             self.hint_children(state, true);
         }
-        Ok(())
+        Ok(crate::CommitOutcome::unchanged(revision))
     }
 }
 impl Drop for PostgresStore {
@@ -1837,7 +1836,7 @@ mod tests {
     }
     #[async_trait]
     impl Checkpoint for Encoder {
-        async fn commit(&self, state: &mut RunState) -> Result<()> {
+        async fn commit(&self, state: &RunState) -> Result<crate::CommitOutcome> {
             let mut hint = self.hint.lock().unwrap();
             let mut child_hints = self.child_hints.lock().unwrap();
             let from = (*hint).min(state.history.len());
@@ -1879,8 +1878,7 @@ mod tests {
                     child_hints.insert(child.id, (child.revision, child.history.len()));
                 }
             }
-            state.revision += 1;
-            Ok(())
+            Ok(crate::CommitOutcome::unchanged(state.revision + 1))
         }
     }
     fn responses(rounds: usize) -> Vec<ModelResponse> {

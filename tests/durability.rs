@@ -206,11 +206,11 @@ async fn stale_generations_and_cancellation_cannot_overwrite_progress() {
     let mut old = db.claim(id).await.unwrap();
     let mut current = db.claim(id).await.unwrap();
     old.phase = Phase::Settled(Settlement::Completed(json!("stale")));
-    assert!(matches!(db.commit(&mut old).await, Err(Error::Stale)));
+    assert!(matches!(db.commit(&old).await, Err(Error::Stale)));
     assert_eq!(db.history("c").await.unwrap().len(), 1);
     db.request_cancel(id).await.unwrap();
     current.phase = Phase::Settled(Settlement::Completed(json!("also stale")));
-    assert!(matches!(db.commit(&mut current).await, Err(Error::Stale)));
+    assert!(matches!(db.commit(&current).await, Err(Error::Stale)));
     let mut host = Host::start(db.clone(), agent, options()).unwrap();
     assert_eq!(
         wait_for(&host, id, RunState::is_terminal).await.phase,
@@ -260,7 +260,8 @@ async fn ordinary_dispatched_effect_recovers_as_unknown_and_can_be_reconciled() 
         format!("{id}/op"),
         OperationStatus::Dispatched,
     )];
-    db.commit(&mut interrupted).await.unwrap();
+    let outcome = db.commit(&interrupted).await.unwrap();
+    interrupted.apply_commit(outcome).unwrap();
     db.close().await.unwrap();
     let db = store(&dir).await;
     let mut host = Host::start(db.clone(), agent, options()).unwrap();
@@ -466,7 +467,8 @@ async fn terminal_uncertainty_remains_resolvable() {
             reason: "cancelled in flight".into(),
         },
     ));
-    db.commit(&mut state).await.unwrap();
+    let outcome = db.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert!(db.due(now_ms(), 10).await.unwrap().is_empty());
     db.resolve(
         id,
@@ -579,7 +581,8 @@ async fn safe_retry_reuses_key_and_completed_batch_members_are_not_repeated() {
             OperationStatus::Dispatched,
         ),
     ];
-    db.commit(&mut state).await.unwrap();
+    let outcome = db.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     db.close().await.unwrap();
     let db = store(&dir).await;
     let mut host = Host::start(db.clone(), agent, options()).unwrap();
@@ -689,7 +692,8 @@ async fn waiting_sibling_does_not_hide_an_abandoned_dispatched_effect() {
             OperationStatus::Dispatched,
         ),
     ];
-    db.commit(&mut state).await.unwrap();
+    let outcome = db.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     db.close().await.unwrap();
     let db = store(&dir).await;
     let mut host = Host::start(db.clone(), agent, options()).unwrap();
@@ -742,7 +746,8 @@ async fn late_error_cannot_suppress_cancel_resolution_or_repair() {
         "wait",
         OperationStatus::Waiting(WaitRequest::Input { prompt: "?".into() }),
     ));
-    db.commit(&mut state).await.unwrap();
+    let outcome = db.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     let old = CheckpointPosition::from(&state);
     db.resolve(resolved, "wait", Resolution::Input(json!("reply")))
         .await
@@ -808,7 +813,8 @@ async fn safe_dispatched_sibling_with_wait_is_recovered_once_without_busy_loop()
     state.pending_response = Some(ModelResponse::tools(
         state.operations.iter().map(|o| o.call.clone()).collect(),
     ));
-    db.commit(&mut state).await.unwrap();
+    let outcome = db.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     let generation = state.generation;
     let mut host = Host::start(db.clone(), agent, options()).unwrap();
     let recovered = wait_for(&host, id, |s| s.generation > generation).await;
@@ -858,7 +864,8 @@ async fn repaired_binding_retries_abandoned_dispatch_behind_an_input_wait() {
     state.pending_response = Some(ModelResponse::tools(
         state.operations.iter().map(|o| o.call.clone()).collect(),
     ));
-    db.commit(&mut state).await.unwrap();
+    let outcome = db.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     let changed = Agent::builder("test", Arc::new(ScriptedModel::new(vec![])))
         .instructions("Changed instructions")
         .tool(tool)
@@ -993,7 +1000,7 @@ async fn host_drain_preserves_record_error_failure() {
     struct FailClaimAndRecord(MemoryStore);
     #[async_trait]
     impl Checkpoint for FailClaimAndRecord {
-        async fn commit(&self, state: &mut RunState) -> Result<()> {
+        async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
             self.0.commit(state).await
         }
     }

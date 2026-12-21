@@ -48,7 +48,8 @@ pub use children::{AttachedChild, ChildOutcome, ChildResult, ParentRun};
 pub use compaction::ContextWindow;
 pub use context::{ContextPolicy, ContextRequest, PriorContext, PriorResult};
 pub use engine::{
-    Agent, AgentBuilder, Checkpoint, Conversation, MemoryCheckpoint, RunControl, Subagent,
+    Agent, AgentBuilder, Checkpoint, CommitEffect, CommitOutcome, Conversation, MemoryCheckpoint,
+    RunControl, Subagent,
 };
 pub use error::{Error, ErrorDetail, Result};
 pub use host::{Host, HostOptions};

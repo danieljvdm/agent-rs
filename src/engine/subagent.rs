@@ -588,7 +588,7 @@ struct ChildCheckpoint {
 }
 #[async_trait]
 impl Checkpoint for ChildCheckpoint {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<crate::CommitOutcome> {
         let synced = self.synced.load(Ordering::Relaxed);
         let history = (state.history.get(synced..))
             .ok_or_else(|| Error::input("history is append-only"))?
@@ -609,9 +609,9 @@ impl Checkpoint for ChildCheckpoint {
         };
         // A window that went away, or refused the commit, has stopped this child.
         self.sender.send(request).map_err(|_| Error::Stale)?;
-        state.revision = response.await.map_err(|_| Error::Stale)??;
+        let revision = response.await.map_err(|_| Error::Stale)??;
         self.synced.store(state.history.len(), Ordering::Relaxed);
-        Ok(())
+        Ok(crate::CommitOutcome::unchanged(revision))
     }
 }
 

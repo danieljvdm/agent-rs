@@ -215,10 +215,7 @@ pub(super) mod tests {
         state.phase = Phase::ModelInFlight;
         // Fail the queue update, after the checkpoint row and the history rows were written.
         trigger(&db, "CREATE TRIGGER fail_dispatch BEFORE UPDATE ON steering BEGIN SELECT RAISE(FAIL, 'injected dispatch failure'); END;").await;
-        assert!(matches!(
-            db.commit(&mut state).await,
-            Err(Error::Storage(_))
-        ));
+        assert!(matches!(db.commit(&state).await, Err(Error::Storage(_))));
         assert_eq!(
             state.history.len(),
             1,
@@ -234,7 +231,8 @@ pub(super) mod tests {
             crate::SteeringStatus::Queued
         );
         trigger(&db, "DROP TRIGGER fail_dispatch;").await;
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         assert_eq!(
             db.steering(id).await.unwrap()[0].status,
             crate::SteeringStatus::Applied {
@@ -248,7 +246,8 @@ pub(super) mod tests {
         // A reopened completion whose resend fails restores the caller's settlement.
         db.steer(id, "b", "another".into()).await.unwrap();
         state.phase = Phase::Ready;
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         state.history.push(HistoryEntry::Exchange {
             response: ModelResponse::final_output(json!("done")),
             results: vec![],
@@ -256,14 +255,12 @@ pub(super) mod tests {
         let completed = Phase::Settled(Settlement::Completed(json!("done")));
         state.phase = completed.clone();
         trigger(&db, "CREATE TRIGGER fail_reopen BEFORE INSERT ON history BEGIN SELECT RAISE(FAIL, 'injected reopen failure'); END;").await;
-        assert!(matches!(
-            db.commit(&mut state).await,
-            Err(Error::Storage(_))
-        ));
+        assert!(matches!(db.commit(&state).await, Err(Error::Storage(_))));
         assert_eq!(state.phase, completed);
         trigger(&db, "DROP TRIGGER fail_reopen;").await;
         let before = db.metrics().transactions;
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         assert_eq!(state.phase, Phase::Ready);
         assert_eq!(
             db.metrics().transactions,
@@ -295,19 +292,22 @@ pub(super) mod tests {
         db.hint(id, Some(3));
         state.history.extend([exchange(1), exchange(2)]);
         state.phase = Phase::ModelInFlight;
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         assert_eq!(state.history.len(), 4);
         assert!(matches!(state.history[3], HistoryEntry::Steering { .. }));
         // The hint now includes the applied entry, so the next delta starts after it.
         assert_eq!(db.hinted(&state), 4);
         state.phase = Phase::Ready;
         state.history.push(exchange(3));
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         // No hint: the whole history is resent and only the new entries are appended.
         db.steer(id, "b", "second".into()).await.unwrap();
         db.hint(id, None);
         state.phase = Phase::ModelInFlight;
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         assert_eq!(state.history.len(), 6);
         assert_eq!(db.status(id).await.unwrap().history, state.history);
         assert_eq!(db.history("c").await.unwrap(), state.history);
@@ -370,7 +370,8 @@ pub(super) mod tests {
                 }
             }
             STATEMENTS.store(0, Ordering::Relaxed);
-            db.commit(&mut state).await.unwrap();
+            let outcome = db.commit(&state).await.unwrap();
+            state.apply_commit(outcome).unwrap();
             counts.push(STATEMENTS.load(Ordering::Relaxed));
         }
         db.call(|db| {
@@ -415,7 +416,8 @@ pub(super) mod tests {
         assert_eq!(db.steering(id).await.unwrap()[0].receipt, receipt);
         let mut state = db.claim(id).await.unwrap();
         state.phase = Phase::ModelInFlight;
-        db.commit(&mut state).await.unwrap();
+        let outcome = db.commit(&state).await.unwrap();
+        state.apply_commit(outcome).unwrap();
         assert!(matches!(state.history[1], HistoryEntry::Steering { .. }));
         db.close().await.unwrap();
     }

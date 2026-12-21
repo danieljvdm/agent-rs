@@ -193,7 +193,8 @@ async fn commits_change_only_what_checkpoint_allows(fixture: &impl Fixture) {
     );
     // A commit outside the two boundaries leaves the queue alone.
     state.usage.model_calls = 1;
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert_eq!(state.history.len(), 1);
     assert_eq!(
         store.steering(id).await.unwrap()[0].status,
@@ -204,7 +205,8 @@ async fn commits_change_only_what_checkpoint_allows(fixture: &impl Fixture) {
 
     // Dispatch: the caller's state gains every queued entry, durably and once.
     state.phase = Phase::ModelInFlight;
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     let applied = HistoryEntry::Steering {
         id: a.id,
         instruction: "first".into(),
@@ -219,7 +221,8 @@ async fn commits_change_only_what_checkpoint_allows(fixture: &impl Fixture) {
         }
     );
     // A second dispatch commit with nothing queued appends nothing.
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert_eq!(state.history.len(), 2);
 
     // Completion with steering queued commits `Ready` instead, keeping the exchange.
@@ -228,7 +231,8 @@ async fn commits_change_only_what_checkpoint_allows(fixture: &impl Fixture) {
     assert_eq!(b.sequence, a.sequence + 1);
     state.history.push(exchange(json!("done")));
     state.phase = Phase::Settled(Settlement::Completed(json!("done")));
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert_eq!(state.phase, Phase::Ready);
     let stored = store.status(id).await.unwrap();
     assert_eq!(stored.phase, Phase::Ready);
@@ -241,7 +245,8 @@ async fn commits_change_only_what_checkpoint_allows(fixture: &impl Fixture) {
     );
     // Any other settlement is final and leaves queued steering unapplied.
     state.phase = Phase::Settled(Settlement::Failed("gave up".into()));
-    store.commit(&mut state).await.unwrap();
+    let outcome = store.commit(&state).await.unwrap();
+    state.apply_commit(outcome).unwrap();
     assert!(state.is_terminal());
     assert!(store.status(id).await.unwrap().is_terminal());
     assert_eq!(
@@ -612,12 +617,12 @@ async fn waits_keep_steering_queued_without_resolving_them(fixture: &impl Fixtur
 struct LoseDispatchAck(Arc<dyn SteeringStore>, AtomicBool);
 #[async_trait]
 impl Checkpoint for LoseDispatchAck {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
-        self.0.commit(state).await?;
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
+        let outcome = self.0.commit(state).await?;
         if matches!(state.phase, Phase::ModelInFlight) && !self.1.swap(true, Ordering::SeqCst) {
             return Err(Error::storage("lost acknowledgement after dispatch commit"));
         }
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -651,7 +656,8 @@ async fn restart_applies_steering_once_and_charges_prior_attempts(
         old.phase = Phase::ModelInFlight;
         old.usage.model_calls = 1;
         old.usage.active_ms = 31_000;
-        store.commit(&mut old).await.unwrap();
+        let outcome = store.commit(&old).await.unwrap();
+        old.apply_commit(outcome).unwrap();
         store
             .steer(id, "a", "Survive this restart.".into())
             .await
@@ -673,7 +679,7 @@ async fn restart_applies_steering_once_and_charges_prior_attempts(
         instructions(&attempt.request.history),
         ["Survive this restart."]
     );
-    assert!(matches!(store.commit(&mut old).await, Err(Error::Stale)));
+    assert!(matches!(store.commit(&old).await, Err(Error::Stale)));
     complete(attempt, json!("recovered"));
     let done = wait_for(&host, id, RunState::is_terminal).await;
     assert_eq!(done.usage.model_calls, 2);
@@ -709,7 +715,8 @@ async fn cancellation_leaves_steering_unapplied_and_out_of_later_runs(fixture: &
         "deadline-key",
         OperationStatus::Waiting(WaitRequest::Until { unix_ms: deadline }),
     ));
-    store.commit(&mut owner).await.unwrap();
+    let outcome = store.commit(&owner).await.unwrap();
+    owner.apply_commit(outcome).unwrap();
     let receipt = store
         .steer(id, "a", "Do not lose this instruction.".into())
         .await
@@ -810,12 +817,13 @@ async fn steering_and_settlement_have_one_atomic_winner(fixture: &impl Fixture) 
         owner.history.push(exchange(json!("done")));
         let steer = store.steer(id, "a", "new instruction".into());
         let (steering, commit) = if order == 0 {
-            tokio::join!(biased; steer, store.commit(&mut owner))
+            tokio::join!(biased; steer, store.commit(&owner))
         } else {
-            let (commit, steering) = tokio::join!(biased; store.commit(&mut owner), steer);
+            let (commit, steering) = tokio::join!(biased; store.commit(&owner), steer);
             (steering, commit)
         };
-        commit.unwrap();
+        let outcome = commit.unwrap();
+        owner.apply_commit(outcome).unwrap();
         let authoritative = store.status(id).await.unwrap();
         if order == 0 {
             let receipt = steering.unwrap();
@@ -1177,16 +1185,19 @@ mod sqlite_contract {
 // Engine-side handling, independent of any store.
 // ---------------------------------------------------------------------------------------------
 
-/// Appends an entry no commit may append.
+/// Reports a non-steering entry in `CommitEffect::Steered`, which no commit may do.
 struct Overreaching;
 #[async_trait]
 impl Checkpoint for Overreaching {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
-        state.revision += 1;
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
+        let revision = state.revision + 1;
         if matches!(state.phase, Phase::ModelInFlight) {
-            state.history.push(HistoryEntry::Input(json!("injected")));
+            return Ok(CommitOutcome::steered(
+                revision,
+                vec![HistoryEntry::Input(json!("injected"))],
+            ));
         }
-        Ok(())
+        Ok(CommitOutcome::unchanged(revision))
     }
 }
 #[tokio::test]

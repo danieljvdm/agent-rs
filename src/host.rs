@@ -72,7 +72,7 @@ impl HostOptions {
 struct StoreCheckpoint<'a, S: ?Sized>(&'a S);
 #[async_trait]
 impl<S: DurableStore + ?Sized> Checkpoint for StoreCheckpoint<'_, S> {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<crate::CommitOutcome> {
         self.0.commit(state).await
     }
 }

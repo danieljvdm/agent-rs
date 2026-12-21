@@ -1206,13 +1206,15 @@ impl Flaky {
 }
 #[async_trait]
 impl Checkpoint for Flaky {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
         if self.commits.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
             return Err(Error::storage("injected commit failure"));
         }
-        state.revision += 1;
-        *self.durable.lock().unwrap() = Some(state.clone());
-        Ok(())
+        let mut saved = state.clone();
+        saved.revision += 1;
+        let revision = saved.revision;
+        *self.durable.lock().unwrap() = Some(saved);
+        Ok(CommitOutcome::unchanged(revision))
     }
 }
 

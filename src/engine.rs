@@ -742,37 +742,89 @@ where
 /// run with [`Error::Incompatible`], and any other failure with [`Error::Storage`]. The engine
 /// reports any other kind of error as `Storage`, with the original as its cause, so a failed
 /// commit never fails the run: see [`Error::fails_run`].
+/// The durable outcome of [`Checkpoint::commit`]: the new persisted revision and any atomic
+/// steering effect applied during the same commit.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+#[non_exhaustive]
+pub struct CommitOutcome {
+    /// The persisted revision after the commit; must be strictly greater than `state.revision`.
+    pub revision: u64,
+    /// Steering effect applied atomically during the commit.
+    pub effect: CommitEffect,
+}
+impl CommitOutcome {
+    /// A commit that persisted `state` unchanged at `revision`.
+    pub const fn unchanged(revision: u64) -> Self {
+        Self {
+            revision,
+            effect: CommitEffect::Unchanged,
+        }
+    }
+    /// A model-dispatch commit that atomically appended queued steering entries.
+    pub const fn steered(revision: u64, entries: Vec<HistoryEntry>) -> Self {
+        Self {
+            revision,
+            effect: CommitEffect::Steered(entries),
+        }
+    }
+    /// A completion commit that found queued steering and persisted [`Phase::Ready`] instead.
+    pub const fn reopened(revision: u64) -> Self {
+        Self {
+            revision,
+            effect: CommitEffect::Reopened,
+        }
+    }
+}
+
+/// Steering effect returned by [`Checkpoint::commit`] and applied to [`RunState`] by the engine.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum CommitEffect {
+    /// Only `state.revision` advanced.
+    Unchanged,
+    /// Queued instructions were appended as [`HistoryEntry::Steering`] during a model-dispatch
+    /// commit.
+    Steered(Vec<HistoryEntry>),
+    /// A [`Settlement::Completed`] commit found queued steering and persisted [`Phase::Ready`]
+    /// instead.
+    Reopened,
+}
+
+/// Persists a run's progress before and after each external effect.
 ///
-/// # What a commit may change
+/// # What a commit may report
 ///
-/// A successful commit advances `state.revision` and changes nothing else in the caller's state,
-/// with two exceptions. Only a [`SteeringStore`](crate::SteeringStore) makes them, only while the
+/// [`commit`](Self::commit) receives an immutable snapshot (`&RunState`) so a checkpoint cannot
+/// mutate any field of the caller's state directly. Instead, it returns a [`CommitOutcome`] carrying
+/// the new revision (which must advance past `state.revision`) and an optional [`CommitEffect`].
+/// Only a [`SteeringStore`](crate::SteeringStore) reports a non-`Unchanged` effect, only while the
 /// run has queued instructions, and each is part of the same atomic, fenced write:
 ///
-/// - **Dispatch.** A commit of a state in [`Phase::ModelInFlight`], which is the commit of a model
-///   call's intent, appends every queued instruction to `state.history` as a
+/// - **Dispatch (`CommitEffect::Steered`).** A commit of a state in [`Phase::ModelInFlight`],
+///   which is the commit of a model call's intent, appends every queued instruction as a
 ///   [`HistoryEntry::Steering`], in acceptance order, and persists them as applied. The engine
 ///   assembles the turn's context after this commit, so the model request includes them.
-/// - **Completion.** A commit of [`Settlement::Completed`] persists [`Phase::Ready`] instead and
-///   sets `state.phase` to `Ready`: the completed exchange stays in history, and the run goes on
-///   to another model turn, which applies the instructions. Other settlements are final, and
-///   instructions still queued then are never applied.
+/// - **Completion (`CommitEffect::Reopened`).** A commit of [`Settlement::Completed`] persists
+///   [`Phase::Ready`] instead and reports [`CommitEffect::Reopened`]: the completed exchange stays
+///   in history, and the run goes on to another model turn, which applies the instructions. Other
+///   settlements are final, and instructions still queued then are never applied.
 ///
 /// Steering targets a root run, never a child of an [attached subagent](crate::Subagent). A
 /// child's progress, admission and settlement reach its root's checkpoint as commits of the root,
 /// in [`Phase::Tools`]: the engine applies each to the root's copy of the child before the root
-/// commits, so they are the caller's changes, not the commit's, and a commit never changes
-/// `state.children`. None of these commits is a dispatch, so queued instructions wait for the
-/// root's own next model turn; a root completes only once every child has settled, so a reopened
-/// completion never leaves a child unsettled; and no child's history ever receives an
-/// instruction. Child work adds no exception to the list above.
+/// commits, so they are the caller's changes, not the commit's. None of these commits is a
+/// dispatch, so queued instructions wait for the root's own next model turn; a root completes only
+/// once every child has settled, so a reopened completion never leaves a child unsettled; and no
+/// child's history ever receives an instruction.
 ///
-/// The engine checks every commit against this list and reports any other change as
-/// [`Error::Storage`].
+/// The engine checks every [`CommitOutcome`] against this contract and reports an invalid
+/// revision or effect as [`Error::Storage`].
 #[async_trait]
 pub trait Checkpoint: Send + Sync {
-    /// Persists `state` as the run's new checkpoint and advances `state.revision`.
-    async fn commit(&self, state: &mut RunState) -> Result<()>;
+    /// Persists `state` as the run's new checkpoint and returns the committed revision and any
+    /// atomic steering effect.
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome>;
 }
 /// A checkpoint that persists nothing and only advances the revision, for runs that live in
 /// memory, as [`Agent::run`] does.
@@ -780,9 +832,12 @@ pub trait Checkpoint: Send + Sync {
 pub struct MemoryCheckpoint;
 #[async_trait]
 impl Checkpoint for MemoryCheckpoint {
-    async fn commit(&self, state: &mut RunState) -> Result<()> {
-        state.revision += 1;
-        Ok(())
+    async fn commit(&self, state: &RunState) -> Result<CommitOutcome> {
+        let revision = state
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| Error::storage("revision counter overflowed"))?;
+        Ok(CommitOutcome::unchanged(revision))
     }
 }
 /// How the caller of [`Agent::drive`] can stop a run and observe it. The default never stops
@@ -2795,12 +2850,7 @@ async fn commit(
 ) -> Result<()> {
     let span = tracing::debug_span!("commit", revision = Empty);
     async {
-        let prev_revision = state.revision;
-        let history_len = state.history.len();
-        let prev_phase = phase_fingerprint(&state.phase);
-        let prev_state = commit_fingerprint(state);
-        let steering = Boundary::of(state);
-        checkpoint
+        let outcome = checkpoint
             .commit(state)
             .await
             .map_err(|error| match error {
@@ -2808,35 +2858,8 @@ async fn commit(
                 // Whatever else a checkpoint reports, the commit failed and the run is unchanged.
                 error => Error::storage(error),
             })?;
-        span.record("revision", state.revision);
-        // The one place the engine takes in what a commit changed, as `Checkpoint` lists it. Appended
-        // steering needs nothing more: context is assembled after the dispatch commit. A reopened
-        // settlement is handled by `settle`, which returns into the drive loop.
-        let revision_advanced = state.revision > prev_revision;
-        let unchanged = commit_fingerprint(state) == prev_state;
-        let same_phase = phase_fingerprint(&state.phase) == prev_phase;
-        let allowed = revision_advanced
-            && unchanged
-            && state.history.len() >= history_len
-            && match steering {
-                Boundary::Apply => {
-                    same_phase
-                        && state.history[history_len..]
-                            .iter()
-                            .all(|entry| matches!(entry, HistoryEntry::Steering { .. }))
-                }
-                Boundary::Reopen if matches!(state.phase, Phase::Ready) => {
-                    state.history.len() == history_len
-                }
-                Boundary::Reopen | Boundary::None => {
-                    same_phase && state.history.len() == history_len
-                }
-            };
-        if !allowed {
-            return Err(Error::storage(
-                "checkpoint changed the run beyond what its contract allows",
-            ));
-        }
+        span.record("revision", outcome.revision);
+        state.apply_commit(outcome)?;
         emit(
             state,
             control,
@@ -2850,184 +2873,43 @@ async fn commit(
     .await
 }
 
+impl RunState {
+    /// Applies a [`CommitOutcome`] returned by [`Checkpoint::commit`] to this state, checking that
+    /// `revision` advanced and that any steering [`CommitEffect`] is legal at the current phase.
+    pub fn apply_commit(&mut self, outcome: CommitOutcome) -> Result<()> {
+        if outcome.revision <= self.revision {
+            return Err(Error::storage(
+                "checkpoint did not advance the run revision",
+            ));
+        }
+        let boundary = Boundary::of(self);
+        match (boundary, outcome.effect) {
+            (_, CommitEffect::Unchanged) => {}
+            (Boundary::Apply, CommitEffect::Steered(entries))
+                if entries
+                    .iter()
+                    .all(|entry| matches!(entry, HistoryEntry::Steering { .. })) =>
+            {
+                self.history.extend(entries);
+            }
+            (Boundary::Reopen, CommitEffect::Reopened) => {
+                self.phase = Phase::Ready;
+            }
+            _ => {
+                return Err(Error::storage(
+                    "checkpoint returned an effect beyond what its contract allows",
+                ));
+            }
+        }
+        self.revision = outcome.revision;
+        Ok(())
+    }
+}
+
 /// A validated model response, carrying either a final answer or a non-empty tool batch.
 enum CheckedResponse<'a> {
     Final(&'a Value),
     Tools(&'a [ToolCall]),
-}
-
-/// Zero-allocation structural hash of `value` for detecting unauthorized mutations across a
-/// `Checkpoint::commit` call.
-fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    match value {
-        Value::Null => 0u8.hash(hasher),
-        Value::Bool(b) => {
-            1u8.hash(hasher);
-            b.hash(hasher);
-        }
-        Value::Number(n) => {
-            2u8.hash(hasher);
-            if let Some(u) = n.as_u64() {
-                0u8.hash(hasher);
-                u.hash(hasher);
-            } else if let Some(i) = n.as_i64() {
-                1u8.hash(hasher);
-                i.hash(hasher);
-            } else if let Some(f) = n.as_f64() {
-                2u8.hash(hasher);
-                f.to_bits().hash(hasher);
-            }
-        }
-        Value::String(s) => {
-            3u8.hash(hasher);
-            s.hash(hasher);
-        }
-        Value::Array(items) => {
-            4u8.hash(hasher);
-            items.len().hash(hasher);
-            for item in items {
-                hash_value(item, hasher);
-            }
-        }
-        Value::Object(map) => {
-            5u8.hash(hasher);
-            map.len().hash(hasher);
-            for (k, v) in map {
-                k.hash(hasher);
-                hash_value(v, hasher);
-            }
-        }
-    }
-}
-
-fn hash_phase(phase: &Phase, hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    match phase {
-        Phase::Ready => 0u8.hash(hasher),
-        Phase::ModelInFlight => 1u8.hash(hasher),
-        Phase::Tools => 2u8.hash(hasher),
-        Phase::Settled(settlement) => {
-            3u8.hash(hasher);
-            match settlement {
-                Settlement::Completed(value) => {
-                    0u8.hash(hasher);
-                    hash_value(value, hasher);
-                }
-                Settlement::Stopped(reason) => {
-                    1u8.hash(hasher);
-                    std::mem::discriminant(reason).hash(hasher);
-                }
-                Settlement::Failed(message) => {
-                    2u8.hash(hasher);
-                    message.hash(hasher);
-                }
-                Settlement::Cancelled => 3u8.hash(hasher),
-            }
-        }
-    }
-}
-
-fn phase_fingerprint(phase: &Phase) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    hash_phase(phase, &mut hasher);
-    hasher.finish()
-}
-
-fn hash_usage(usage: &Usage, hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    usage.model_calls.hash(hasher);
-    usage.tool_calls.hash(hasher);
-    usage.input_tokens.hash(hasher);
-    usage.output_tokens.hash(hasher);
-    usage.active_ms.hash(hasher);
-}
-
-fn hash_response(response: &ModelResponse, hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    response.output.is_some().hash(hasher);
-    if let Some(output) = &response.output {
-        hash_value(output, hasher);
-    }
-    response.tools.len().hash(hasher);
-    for call in &response.tools {
-        call.id.hash(hasher);
-        call.name.hash(hasher);
-        hash_value(&call.arguments, hasher);
-    }
-    response.usage.input.hash(hasher);
-    response.usage.output.hash(hasher);
-}
-
-fn hash_operations(ops: &[Operation], hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    ops.len().hash(hasher);
-    for op in ops {
-        op.call.id.hash(hasher);
-        op.call.name.hash(hasher);
-        hash_value(&op.call.arguments, hasher);
-        op.idempotency_key.hash(hasher);
-        match &op.status {
-            OperationStatus::Pending => 0u8.hash(hasher),
-            OperationStatus::Approval => 1u8.hash(hasher),
-            OperationStatus::Dispatched => 2u8.hash(hasher),
-            OperationStatus::Waiting(WaitRequest::Input { prompt }) => {
-                3u8.hash(hasher);
-                prompt.hash(hasher);
-            }
-            OperationStatus::Waiting(WaitRequest::Until { unix_ms }) => {
-                4u8.hash(hasher);
-                unix_ms.hash(hasher);
-            }
-            OperationStatus::Complete(result) => {
-                5u8.hash(hasher);
-                result.call_id.hash(hasher);
-                result.is_error.hash(hasher);
-                hash_value(&result.value, hasher);
-            }
-            OperationStatus::Unknown { reason } => {
-                6u8.hash(hasher);
-                reason.hash(hasher);
-            }
-            OperationStatus::Child { run_id } => {
-                7u8.hash(hasher);
-                run_id.hash(hasher);
-            }
-        }
-    }
-}
-
-/// Fingerprint of everything in `state` that `Checkpoint::commit` must leave unchanged
-/// (independent of retained history length so commit verification stays O(current batch)).
-fn commit_fingerprint(state: &RunState) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    state.version.hash(&mut hasher);
-    state.id.hash(&mut hasher);
-    state.conversation_id.hash(&mut hasher);
-    state.agent_id.hash(&mut hasher);
-    state.expires_at_ms.hash(&mut hasher);
-    state.generation.hash(&mut hasher);
-    state.cancel_requested.hash(&mut hasher);
-    hash_usage(&state.usage, &mut hasher);
-    hash_usage(&state.child_usage, &mut hasher);
-    state.prior_context.len().hash(&mut hasher);
-    state.pending_response.is_some().hash(&mut hasher);
-    if let Some(response) = &state.pending_response {
-        hash_response(response, &mut hasher);
-    }
-    hash_operations(&state.operations, &mut hasher);
-    state.children.len().hash(&mut hasher);
-    for child in &state.children {
-        child.call_id.hash(&mut hasher);
-        child.state.id.hash(&mut hasher);
-        child.state.revision.hash(&mut hasher);
-        child.state.history.len().hash(&mut hasher);
-        hash_phase(&child.state.phase, &mut hasher);
-        hash_usage(&child.state.usage, &mut hasher);
-    }
-    hasher.finish()
 }
 #[tracing::instrument(level = "debug", skip_all)]
 async fn settle(
