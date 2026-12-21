@@ -11,7 +11,10 @@ use super::{
     Progress, ProgressRef, decode, encode, insert_history, load_history, sql_time,
     upsert_operations,
 };
-use crate::types::STATE_VERSION;
+use crate::types::{
+    STATE_VERSION, classify_progress_depth, encode_checked, encode_checked_entry,
+    encode_checked_operation, encode_checked_value,
+};
 use crate::{AttachedChild, Error, ParentRun, Result, RunId, RunState};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashMap;
@@ -74,13 +77,30 @@ pub(super) fn changed(
             .map(|(_, len)| len)
             .filter(|len| *len <= child.history.len())
             .unwrap_or(0);
+        let progress = encode_checked::<Progress>(
+            &ProgressRef::of(child),
+            classify_progress_depth(
+                &child.phase,
+                child.pending_response.as_ref(),
+                &child.operations,
+            )?,
+        )?;
+        let history = child.history[history_from..]
+            .iter()
+            .map(encode_checked_entry)
+            .collect::<Result<Vec<_>>>()?;
+        let operations = child
+            .operations
+            .iter()
+            .map(|op| Ok((op.call.id.clone(), encode_checked_operation(op)?)))
+            .collect::<Result<Vec<_>>>()?;
         let acceptance = match known {
             Some(_) => None,
             None => Some(Acceptance {
                 conversation: child.conversation_id.clone(),
                 agent_id: child.agent_id.clone(),
-                binding: encode(&child.binding)?,
-                input: encode(&child.input)?,
+                binding: encode_checked_value(&child.binding)?,
+                input: encode_checked_value(&child.input)?,
                 limits: encode(&child.limits)?,
                 expires_at: sql_time(child.expires_at_ms),
             }),
@@ -91,15 +111,11 @@ pub(super) fn changed(
             call_id: call_id.clone(),
             conversation: child.conversation_id.clone(),
             revision: child.revision,
-            progress: encode(&ProgressRef::of(child))?,
+            progress,
             history_len: child.history.len(),
             history_from,
-            history: (child.history[history_from..].iter())
-                .map(encode)
-                .collect::<Result<_>>()?,
-            operations: (child.operations.iter())
-                .map(|op| Ok((op.call.id.clone(), encode(op)?)))
-                .collect::<Result<_>>()?,
+            history,
+            operations,
             acceptance,
         });
     }
@@ -115,13 +131,16 @@ pub(super) fn write(
 ) -> Result<Option<u64>> {
     let mut writes = 0;
     for child in deltas {
-        let stored: Option<(i64, i64)> = tx
-            .prepare_cached("SELECT revision,history_len FROM children WHERE child_id=?1")
+        let stored: Option<(i64, i64, String)> = tx
+            .prepare_cached(
+                "SELECT c.revision,c.history_len,r.conversation
+                FROM children c JOIN runs r ON r.id=c.child_id WHERE c.child_id=?1",
+            )
             .map_err(Error::storage)?
-            .query_row([&child.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row([&child.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(Error::storage)?;
-        let durable = match stored {
+        let (durable, conversation) = match stored {
             None => {
                 let Some(acceptance) = &child.acceptance else {
                     return Ok(None);
@@ -162,10 +181,13 @@ pub(super) fn write(
                 ])
                 .map_err(Error::storage)?;
                 writes += 2;
-                0
+                (0, acceptance.conversation.clone())
             }
-            Some((revision, _)) if revision as u64 == child.revision => continue,
-            Some((_, durable)) => {
+            Some((_, _, stored_conversation)) if stored_conversation != child.conversation => {
+                return Err(Error::input("child conversation is immutable"));
+            }
+            Some((revision, _, _)) if revision as u64 == child.revision => continue,
+            Some((_, durable, stored_conversation)) => {
                 let durable = usize::try_from(durable).map_err(Error::storage)?;
                 if durable < child.history_from {
                     return Ok(None);
@@ -185,11 +207,11 @@ pub(super) fn write(
                 ])
                 .map_err(Error::storage)?;
                 writes += 1;
-                durable
+                (durable, stored_conversation)
             }
         };
         let new = &child.history[durable - child.history_from..];
-        writes += insert_history(tx, &child.id, &child.conversation, durable, new)?
+        writes += insert_history(tx, &child.id, &conversation, durable, new)?
             + upsert_operations(tx, &child.id, &child.operations)?;
     }
     Ok(Some(writes))

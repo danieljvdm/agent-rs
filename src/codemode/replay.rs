@@ -132,29 +132,43 @@ pub(crate) const MAX_RECORDED_CALLS: usize = 100;
 /// that makes more ends, rather than loop on them until its deadline.
 pub(crate) const MAX_REFUSED_CALLS: usize = 1_000;
 
-/// How each call of a script ended, for the result of a script that throws.
+/// How each call of a script ended, in issue order, for the result of a script that throws.
 #[derive(Default)]
 struct Record {
     calls: Vec<CallRecord>,
     omitted: usize,
 }
 impl Record {
-    fn push(&mut self, tool: String, id: Option<String>, status: CallStatus) {
-        if self.calls.len() < MAX_RECORDED_CALLS {
-            self.calls.push(CallRecord { tool, id, status });
+    /// Reserves a slot at the call's issue number, defaulting to `NotDispatched` until resolved.
+    fn issue(&mut self, number: usize, tool: String) {
+        if number < MAX_RECORDED_CALLS {
+            debug_assert_eq!(self.calls.len(), number);
+            self.calls.push(CallRecord {
+                tool,
+                id: None,
+                status: CallStatus::NotDispatched,
+            });
         } else {
             self.omitted += 1;
         }
     }
-    /// The outcome of a script that threw `error`, with the calls still unanswered.
+    /// Records the outcome of a previously issued call at its issue slot.
+    fn finish(&mut self, number: usize, id: Option<String>, status: CallStatus) {
+        if let Some(slot) = self.calls.get_mut(number) {
+            slot.id = id;
+            slot.status = status;
+        }
+    }
+    /// The outcome of a script that threw `error`, after recording any late issued calls.
     fn threw(
         mut self,
         error: String,
         logs: Vec<String>,
-        unanswered: impl IntoIterator<Item = ScriptCall>,
+        next_number: usize,
+        late_issued: impl IntoIterator<Item = ScriptCall>,
     ) -> Outcome {
-        for call in unanswered {
-            self.push(call.tool, None, CallStatus::NotDispatched);
+        for (offset, call) in late_issued.into_iter().enumerate() {
+            self.issue(next_number + offset, call.tool);
         }
         Outcome::Threw {
             error: bounded(error),
@@ -205,6 +219,7 @@ pub(crate) fn replay(
                 for call in calls {
                     let number = issued;
                     issued += 1;
+                    record.issue(number, call.tool.clone());
                     match check(&call) {
                         Ok(()) => waiting.push((number, call)),
                         Err(reason) => {
@@ -213,7 +228,7 @@ pub(crate) fn replay(
                                 value: Value::String(reason),
                                 is_error: true,
                             });
-                            record.push(call.tool, None, CallStatus::Rejected);
+                            record.finish(number, None, CallStatus::Rejected);
                             refused += 1;
                         }
                     }
@@ -226,8 +241,7 @@ pub(crate) fn replay(
                         "the script made more than {MAX_REFUSED_CALLS} calls that were refused \
                          before dispatch"
                     );
-                    let unanswered = waiting.into_iter().map(|(_, call)| call);
-                    return Ok(record.threw(error, session.logs(), unanswered));
+                    return Ok(record.threw(error, session.logs(), issued, std::iter::empty()));
                 }
                 if !answers.is_empty() {
                     continue;
@@ -254,7 +268,7 @@ pub(crate) fn replay(
                 if !matches {
                     return Err(diverged());
                 }
-                for ((number, call), (recorded, result)) in
+                for ((number, _), (recorded, result)) in
                     waiting.drain(..).zip(round.calls.iter().zip(round.results))
                 {
                     answers.push(Answer {
@@ -267,7 +281,7 @@ pub(crate) fn replay(
                     } else {
                         CallStatus::Succeeded
                     };
-                    record.push(call.tool, Some(recorded.id.clone()), status);
+                    record.finish(number, Some(recorded.id.clone()), status);
                 }
                 dispatched += round.calls.len();
             }
@@ -276,7 +290,7 @@ pub(crate) fn replay(
                     return Err(diverged());
                 }
                 let logs = session.logs();
-                let (error, issued) = match step {
+                let (error, late_issued) = match step {
                     // A runtime must not report a return while calls wait; treat it as the
                     // un-awaited calls it is.
                     Step::Returned(_) if !waiting.is_empty() => {
@@ -286,8 +300,7 @@ pub(crate) fn replay(
                     Step::Threw { error, issued } => (error, issued),
                     Step::Blocked(_) => unreachable!("matched above"),
                 };
-                let unanswered = waiting.into_iter().map(|(_, call)| call).chain(issued);
-                return Ok(record.threw(error, logs, unanswered));
+                return Ok(record.threw(error, logs, issued, late_issued));
             }
         }
     }

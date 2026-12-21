@@ -42,27 +42,44 @@ impl ExtractiveSummarizer {
     }
 }
 
-/// Splits at newlines and at `.`, `!` or `?` followed by whitespace or the end.
-fn sentences(text: &str) -> Vec<&str> {
-    let mut result = Vec::new();
-    let mut start = 0;
-    for (offset, c) in text.char_indices() {
-        let end = offset + c.len_utf8();
-        if c == '\n'
-            || (matches!(c, '.' | '!' | '?')
-                && text[end..].chars().next().is_none_or(char::is_whitespace))
-        {
-            let sentence = text[start..end].trim();
-            if !sentence.is_empty() {
-                result.push(sentence);
+/// Lazily yields trimmed non-empty sentences split at newlines and at `.`, `!` or `?` followed
+/// by whitespace or the end of the text, without allocating a vector per source.
+struct Sentences<'a> {
+    rest: &'a str,
+}
+impl<'a> Sentences<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { rest: text }
+    }
+}
+impl<'a> Iterator for Sentences<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.rest.is_empty() {
+            let mut split = self.rest.len();
+            for (offset, c) in self.rest.char_indices() {
+                let end = offset + c.len_utf8();
+                if c == '\n'
+                    || (matches!(c, '.' | '!' | '?')
+                        && self.rest[end..]
+                            .chars()
+                            .next()
+                            .is_none_or(char::is_whitespace))
+                {
+                    split = end;
+                    break;
+                }
             }
-            start = end;
+            let (head, tail) = self.rest.split_at(split);
+            self.rest = tail;
+            let sentence = head.trim();
+            if !sentence.is_empty() {
+                return Some(sentence);
+            }
         }
+        None
     }
-    if !text[start..].trim().is_empty() {
-        result.push(text[start..].trim());
-    }
-    result
 }
 
 impl Summarizer for ExtractiveSummarizer {
@@ -87,7 +104,7 @@ impl Summarizer for ExtractiveSummarizer {
         let mut inputs: Vec<_> = sources
             .iter()
             .filter(|source| source.trust == SourceTrust::Approved)
-            .map(|source| (source, sentences(&source.text).into_iter()))
+            .map(|source| (source, Sentences::new(&source.text)))
             .collect();
         let mut content = String::new();
         let mut provenance = Vec::new();
@@ -135,5 +152,63 @@ impl Summarizer for ExtractiveSummarizer {
             content,
             sources: provenance,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::SourceRef;
+
+    fn eager_sentences(text: &str) -> Vec<&str> {
+        let mut result = Vec::new();
+        let mut start = 0;
+        for (offset, c) in text.char_indices() {
+            let end = offset + c.len_utf8();
+            if c == '\n'
+                || (matches!(c, '.' | '!' | '?')
+                    && text[end..].chars().next().is_none_or(char::is_whitespace))
+            {
+                let sentence = text[start..end].trim();
+                if !sentence.is_empty() {
+                    result.push(sentence);
+                }
+                start = end;
+            }
+        }
+        if !text[start..].trim().is_empty() {
+            result.push(text[start..].trim());
+        }
+        result
+    }
+
+    #[test]
+    fn lazy_sentences_match_eager_splitting_and_stop_at_cap() {
+        for sample in [
+            "",
+            "   \n\n  ",
+            "The fare is €18.50. Take the train!",
+            "Meet Zoë at 09:30? Yes!\nLine two.\r\n日本語! 🦀? Trailing",
+            "No punctuation at all",
+            "A.B.C. End.",
+        ] {
+            let lazy: Vec<_> = Sentences::new(sample).collect();
+            assert_eq!(lazy, eager_sentences(sample), "sample={sample:?}");
+        }
+        // A long rejected first sentence is skipped in favor of a shorter second sentence.
+        let src = MemorySource {
+            reference: SourceRef {
+                scope: "s".into(),
+                id: "long".into(),
+                revision: "1".into(),
+            },
+            text: format!("{}. Short!", "é".repeat(40)),
+            trust: SourceTrust::Approved,
+        };
+        let summary = ExtractiveSummarizer::new(1, 16)
+            .unwrap()
+            .summarize(&[src])
+            .unwrap();
+        assert_eq!(summary.content, "Short!");
     }
 }

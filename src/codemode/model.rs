@@ -11,7 +11,10 @@ use futures::stream;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -37,9 +40,11 @@ pub struct ScriptModel {
     inner: Arc<Inner>,
 }
 struct Inner {
-    /// For each run with a turn in flight, a receiver that closes when its interpreter's thread
-    /// is done, so `cleanup` can wait for it.
-    running: Mutex<HashMap<RunId, oneshot::Receiver<()>>>,
+    /// For each run with a turn in flight, its attempt ID and a receiver that closes when its
+    /// interpreter's thread is done, so `cleanup` can wait for it. The blocking task removes its
+    /// own entry on exit so an abandoned waiter does not leak map entries.
+    running: Mutex<HashMap<RunId, (u64, oneshot::Receiver<()>)>>,
+    next_attempt: AtomicU64,
     runtime: Arc<dyn ScriptRuntime>,
     tools: HashMap<String, Arc<dyn Tool>>,
     functions: Vec<ScriptFunction>,
@@ -54,6 +59,7 @@ impl ScriptModel {
         tools: impl IntoIterator<Item = Arc<dyn Tool>>,
         limits: ScriptLimits,
     ) -> Result<Self> {
+        limits.validate()?;
         let mut by_name = HashMap::new();
         let mut identifiers = HashMap::new();
         let mut functions = Vec::new();
@@ -79,6 +85,7 @@ impl ScriptModel {
         Ok(Self {
             inner: Arc::new(Inner {
                 running: Mutex::default(),
+                next_attempt: AtomicU64::new(0),
                 runtime,
                 tools: by_name,
                 functions,
@@ -125,14 +132,42 @@ impl Model for ScriptModel {
                 ModelResponse::final_output(json!({"error": error, "logs": [], "calls": []}));
             return Ok(Box::pin(stream::iter([Ok(ModelEvent::Response(response))])));
         }
+        let attempt = self.inner.next_attempt.fetch_add(1, Ordering::Relaxed);
+        let run_id = request.run_id;
         let (done, finished) = oneshot::channel::<()>();
         (self.inner.running.lock())
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(request.run_id, finished);
+            .insert(run_id, (attempt, finished));
+        struct RunFinish {
+            inner: Arc<Inner>,
+            run_id: RunId,
+            attempt: u64,
+            _done: oneshot::Sender<()>,
+        }
+        impl Drop for RunFinish {
+            fn drop(&mut self) {
+                let mut map = self
+                    .inner
+                    .running
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if map
+                    .get(&self.run_id)
+                    .is_some_and(|(id, _)| *id == self.attempt)
+                {
+                    map.remove(&self.run_id);
+                }
+            }
+        }
         // A session is not `Send`: it is made, driven and dropped on one blocking thread. If the
         // turn ends first, `cancel` interrupts it and `cleanup` waits for the thread.
         let outcome = tokio::task::spawn_blocking(move || {
-            let _done = done;
+            let _finish = RunFinish {
+                inner: inner.clone(),
+                run_id,
+                attempt,
+                _done: done,
+            };
             inner.turn(&history, cancel)
         })
         .await
@@ -146,7 +181,8 @@ impl Model for ScriptModel {
     async fn cleanup(&self, run_id: RunId) -> Result<()> {
         let finished = (self.inner.running.lock())
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&run_id);
+            .remove(&run_id)
+            .map(|(_, rx)| rx);
         if let Some(finished) = finished {
             // Closed, whether sent or dropped, once the thread is done.
             let _ = finished.await;

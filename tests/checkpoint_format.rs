@@ -208,3 +208,423 @@ async fn corrupt_or_foreign_data_is_a_storage_error() {
         }
     }
 }
+
+#[test]
+fn legacy_null_tool_turn_decodes_with_none_output() {
+    // A persisted tool turn with `"output": null` still decodes with `output: None`.
+    let tool_turn: ModelResponse = serde_json::from_str(
+        r#"{"output":null,"tools":[{"id":"c1","name":"t","arguments":{}}],"usage":{"input":1,"output":2}}"#,
+    )
+    .unwrap();
+    assert_eq!(tool_turn.output, None);
+    assert_eq!(tool_turn.tools.len(), 1);
+}
+
+#[tokio::test]
+async fn opening_foreign_or_unsupported_sqlite_file_leaves_it_untouched() {
+    let dir = TempDir::new().unwrap();
+    let foreign_path = dir.path().join("foreign.sqlite");
+    {
+        let conn = Connection::open(&foreign_path).unwrap();
+        conn.execute_batch("CREATE TABLE notes(body TEXT);")
+            .unwrap();
+    }
+    assert!(matches!(
+        SqliteStore::open(&foreign_path).await,
+        Err(Error::Incompatible(_))
+    ));
+    let conn = Connection::open(&foreign_path).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    let has_runs: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='runs')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((version, mode.as_str(), has_runs), (0, "delete", false));
+
+    // Unsupported schema version must also leave journal mode untouched.
+    let future_path = dir.path().join("future.sqlite");
+    {
+        let conn = Connection::open(&future_path).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+    }
+    assert!(matches!(
+        SqliteStore::open(&future_path).await,
+        Err(Error::Incompatible(_))
+    ));
+    let conn = Connection::open(&future_path).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+
+    // Version-0 DB holding only a view or a table named `sqlitex` (LIKE wildcard edge case)
+    // must be rejected read-only without changing journal mode or user_version.
+    for (name, ddl) in [
+        ("view_only.sqlite", "CREATE VIEW v AS SELECT 1;"),
+        ("sqlitex.sqlite", "CREATE TABLE sqlitex(id INTEGER);"),
+    ] {
+        let path = dir.path().join(name);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(ddl).unwrap();
+        }
+        assert!(
+            matches!(SqliteStore::open(&path).await, Err(Error::Incompatible(_))),
+            "{name}"
+        );
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!((version, mode.as_str()), (0, "delete"), "{name}");
+    }
+
+    // Version-2 lookalike with incompatible columns on core or optional tables must be
+    // rejected read-only before WAL or DDL.
+    let bad_core = dir.path().join("v2_lookalike_core.sqlite");
+    {
+        let conn = Connection::open(&bad_core).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs(x TEXT);
+             CREATE TABLE checkpoints(x TEXT);
+             CREATE TABLE history(x TEXT);
+             CREATE TABLE operations(x TEXT);
+             PRAGMA user_version=2;",
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        SqliteStore::open(&bad_core).await,
+        Err(Error::Incompatible(_))
+    ));
+    let conn = Connection::open(&bad_core).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    let has_steering: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='steering')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((mode.as_str(), has_steering), ("delete", false));
+
+    // Version-2 DB with valid core tables plus an incompatible optional table is rejected
+    // read-only before WAL.
+    let bad_optional = dir.path().join("v2_lookalike_optional.sqlite");
+    {
+        let store = SqliteStore::open(&bad_optional).await.unwrap();
+        store.close().await.unwrap();
+        let conn = Connection::open(&bad_optional).unwrap();
+        conn.pragma_update(None, "journal_mode", "delete").unwrap();
+        conn.execute_batch("DROP TABLE steering; CREATE TABLE steering(wrong TEXT);")
+            .unwrap();
+    }
+    assert!(matches!(
+        SqliteStore::open(&bad_optional).await,
+        Err(Error::Incompatible(_))
+    ));
+    let conn = Connection::open(&bad_optional).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}
+
+#[tokio::test]
+async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() {
+    fn nest(depth: usize) -> serde_json::Value {
+        let mut value = json!(0);
+        for _ in 0..depth {
+            value = json!([value]);
+        }
+        value
+    }
+    fn insert_legacy_settled(
+        conn: &Connection,
+        agent: &Agent,
+        conversation: &str,
+        id: RunId,
+        input: &serde_json::Value,
+    ) {
+        let binding = serde_json::to_string(agent.binding()).unwrap();
+        let limits = serde_json::to_string(agent.limits()).unwrap();
+        let progress = serde_json::to_string(&json!({
+            "cancel_requested": false,
+            "phase": {"Settled": {"Completed": "old-done"}},
+            "usage": {"model_calls": 1, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
+            "pending_response": null,
+            "operations": [],
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
+             VALUES(?1,?2,'old-key',1,'legacy-agent',?3,?4,?5,NULL,'[]')",
+            rusqlite::params![
+                id.to_string(),
+                conversation,
+                binding,
+                serde_json::to_string(input).unwrap(),
+                limits
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
+             VALUES(?1,?2,1,1,1,?3,1,NULL,0)",
+            rusqlite::params![id.to_string(), conversation, progress],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,?2,0,?3)",
+            rusqlite::params![
+                id.to_string(),
+                conversation,
+                serde_json::to_string(&HistoryEntry::Input(input.clone())).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    fn insert_legacy_pending(
+        conn: &Connection,
+        agent: &Agent,
+        tool: &Arc<dyn Tool>,
+        conversation: &str,
+        id: RunId,
+        call_id: &str,
+        args: &serde_json::Value,
+    ) {
+        let binding = serde_json::to_string(agent.binding()).unwrap();
+        let limits = serde_json::to_string(agent.limits()).unwrap();
+        let call = ToolCall {
+            id: call_id.into(),
+            name: "ask".into(),
+            arguments: args.clone(),
+        };
+        let op = Operation::new(
+            call.clone(),
+            tool.spec().clone(),
+            format!("{id}/{call_id}"),
+            OperationStatus::Waiting(WaitRequest::Input {
+                prompt: "continue?".into(),
+            }),
+        );
+        let progress = serde_json::to_string(&json!({
+            "cancel_requested": false,
+            "phase": "Tools",
+            "usage": {"model_calls": 1, "tool_calls": 1, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
+            "pending_response": ModelResponse::tools(vec![call]),
+            "operations": [&op],
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
+             VALUES(?1,?2,'pending-key',1,'legacy-agent',?3,'\"start\"',?4,NULL,'[]')",
+            rusqlite::params![id.to_string(), conversation, binding, limits],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
+             VALUES(?1,?2,1,1,1,?3,0,NULL,0)",
+            rusqlite::params![id.to_string(), conversation, progress],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,?2,0,?3)",
+            rusqlite::params![
+                id.to_string(),
+                conversation,
+                serde_json::to_string(&HistoryEntry::Input(json!("start"))).unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operations(run_id,call_id,operation) VALUES(?1,?2,?3)",
+            rusqlite::params![id.to_string(), call_id, serde_json::to_string(&op).unwrap()],
+        )
+        .unwrap();
+    }
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("legacy-deep.sqlite");
+    let tool = typed_tool::<serde_json::Value, serde_json::Value, _, _>(
+        ToolSpec::new("ask", "1").with_retry(RetryPolicy::ReadOnly),
+        |_, _| async {
+            Ok(ToolOutput::Wait(WaitRequest::Input {
+                prompt: "continue?".into(),
+            }))
+        },
+    );
+    let agent = Agent::builder(
+        "legacy-agent",
+        Arc::new(ScriptedModel::new(vec![
+            ModelResponse::final_output(json!("followed-up")),
+            ModelResponse::final_output(json!("resumed")),
+        ])),
+    )
+    .tool(tool.clone())
+    .build()
+    .unwrap();
+
+    // Seed a valid v2 database so the raw pre-upgrade rows below sit in real v2 tables.
+    let db = SqliteStore::open(&path).await.unwrap();
+    let seed_id = db
+        .accept(&agent, "seed", "k", json!("seed"), None)
+        .await
+        .unwrap();
+    let mut seed_state = db.claim(seed_id).await.unwrap();
+    seed_state.phase = Phase::Settled(Settlement::Cancelled);
+    db.commit(&mut seed_state).await.unwrap();
+    db.close().await.unwrap();
+
+    // Populate pre-upgrade rows at depth 65 (fast path) and 113 (envelope-verified legacy path),
+    // plus a 126-deep standalone history entry whose wrapped `prior_context` hits serde_json's
+    // 128-level recursion limit.
+    let legacy_cases: Vec<_> = [65_usize, 113]
+        .into_iter()
+        .map(|depth| (depth, nest(depth), RunId::new_v4(), RunId::new_v4()))
+        .collect();
+    {
+        let conn = Connection::open(&path).unwrap();
+        for (depth, value, settled_id, pending_id) in &legacy_cases {
+            insert_legacy_settled(
+                &conn,
+                &agent,
+                &format!("legacy-{depth}"),
+                *settled_id,
+                value,
+            );
+            insert_legacy_pending(
+                &conn,
+                &agent,
+                &tool,
+                &format!("legacy-{depth}-pending"),
+                *pending_id,
+                &format!("wait-{depth}"),
+                value,
+            );
+        }
+        insert_legacy_settled(&conn, &agent, "legacy-126", RunId::new_v4(), &nest(126));
+    }
+
+    let db = SqliteStore::open(&path).await.unwrap();
+    let mut verified = Vec::new();
+    for (depth, deep, settled_id, pending_id) in &legacy_cases {
+        let conv = format!("legacy-{depth}");
+        let call_id = format!("wait-{depth}");
+        let turn_agent = Agent::builder(
+            "legacy-agent",
+            Arc::new(ScriptedModel::new(vec![
+                ModelResponse::final_output(json!(format!("followed-{depth}"))),
+                ModelResponse::final_output(json!(format!("resumed-{depth}"))),
+            ])),
+        )
+        .tool(tool.clone())
+        .build()
+        .unwrap();
+
+        assert_eq!(db.status(*settled_id).await.unwrap().input, *deep);
+        assert!(matches!(
+            db.accept(&turn_agent, &conv, "reject-new-deep", deep.clone(), None)
+                .await,
+            Err(Error::Input(_))
+        ));
+        let next_id = db
+            .accept(&turn_agent, &conv, "follow-up", json!("follow-up"), None)
+            .await
+            .unwrap();
+        let mut next = db.claim(next_id).await.unwrap();
+        assert_eq!(next.prior_context, vec![HistoryEntry::Input(deep.clone())]);
+        turn_agent
+            .drive(&mut next, &db, RunControl::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            next.phase,
+            Phase::Settled(Settlement::Completed(json!(format!("followed-{depth}"))))
+        );
+
+        assert!(matches!(
+            db.resolve(*pending_id, &call_id, Resolution::Input(deep.clone()))
+                .await,
+            Err(Error::Input(_))
+        ));
+        db.resolve(*pending_id, &call_id, Resolution::Input(json!("ok")))
+            .await
+            .unwrap();
+        let mut pending = db.claim(*pending_id).await.unwrap();
+        turn_agent
+            .drive(&mut pending, &db, RunControl::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            pending.phase,
+            Phase::Settled(Settlement::Completed(json!(format!("resumed-{depth}"))))
+        );
+        verified.push((*depth, next_id, *pending_id, deep.clone()));
+    }
+
+    // Real non-decodable boundaries are rejected before writing unreadable rows:
+    // (1) 126-deep history entry decodes standalone (127 containers), yet fails in `prior_context`
+    //     (`Vec<HistoryEntry>`, 128 containers),
+    // (2) 125-deep operation argument in `checkpoints.progress` exceeds serde_json's limit.
+    assert_eq!(db.history("legacy-126").await.unwrap().len(), 1);
+    assert!(matches!(
+        db.accept(&agent, "legacy-126", "follow-up", json!("hi"), None)
+            .await,
+        Err(Error::Input(_))
+    ));
+    let probe_id = db
+        .accept(&agent, "boundary-op", "k", json!("start"), None)
+        .await
+        .unwrap();
+    let mut bad_op_state = db.claim(probe_id).await.unwrap();
+    bad_op_state.phase = Phase::Tools;
+    bad_op_state.operations.push(Operation::new(
+        ToolCall {
+            id: "too-deep".into(),
+            name: "ask".into(),
+            arguments: nest(125),
+        },
+        tool.spec().clone(),
+        "too-deep-key",
+        OperationStatus::Pending,
+    ));
+    assert!(matches!(
+        db.commit(&mut bad_op_state).await,
+        Err(Error::Input(_))
+    ));
+    db.close().await.unwrap();
+
+    // Everything written above deserializes cleanly on reopen.
+    let reopened = SqliteStore::open(&path).await.unwrap();
+    for (depth, next_id, pending_id, deep) in verified {
+        assert_eq!(
+            reopened.status(next_id).await.unwrap().prior_context,
+            vec![HistoryEntry::Input(deep.clone())]
+        );
+        assert_eq!(
+            reopened.status(pending_id).await.unwrap().phase,
+            Phase::Settled(Settlement::Completed(json!(format!("resumed-{depth}"))))
+        );
+        assert_eq!(
+            reopened.operations(pending_id).await.unwrap()[0]
+                .call
+                .arguments,
+            deep
+        );
+    }
+    reopened.close().await.unwrap();
+}

@@ -9,6 +9,291 @@ use std::{
 use uuid::Uuid;
 /// The [`RunState::version`] this build writes and accepts.
 pub(crate) const STATE_VERSION: u32 = 1;
+/// Maximum JSON container nesting depth accepted in new inputs, outputs, tool results,
+/// resolutions, and bindings. Keeps newly created payloads well within `serde_json`'s 128-level
+/// recursion limit.
+pub(crate) const MAX_JSON_DEPTH: usize = 64;
+/// Fast safe threshold for already-stored values: any value nested at most 112 levels fits
+/// inside every persisted envelope (`serde_json`'s 128-level recursion limit) with zero extra
+/// serialization or allocations.
+pub(crate) const MAX_COMPAT_JSON_DEPTH: usize = 112;
+/// Hard ceiling matching `serde_json`'s default recursion limit. Values deeper than this can
+/// never be decoded by `serde_json` in any envelope, and bounding recursion here prevents
+/// unbounded serialization or parsing before validating rare 113..=128 legacy envelopes.
+pub(crate) const MAX_SERDE_JSON_DEPTH: usize = 128;
+
+/// Classification of an already-stored JSON value's nesting depth against the fast safe
+/// threshold ([`MAX_COMPAT_JSON_DEPTH`]) and hard decoder ceiling ([`MAX_SERDE_JSON_DEPTH`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistedDepth {
+    /// At most 112 levels: guaranteed decodable in every persisted envelope without re-parsing.
+    FastSafe,
+    /// Between 113 and 128 levels: verify against the exact serialized envelope before writing.
+    VerifyEnvelope,
+}
+impl PersistedDepth {
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::FastSafe, Self::FastSafe) => Self::FastSafe,
+            _ => Self::VerifyEnvelope,
+        }
+    }
+    pub(crate) fn needs_verify(self) -> bool {
+        matches!(self, Self::VerifyEnvelope)
+    }
+}
+
+/// Rejects JSON values nested deeper than `limit` without allocating.
+/// Recursion is strictly bounded to `limit` frames.
+pub(crate) fn check_json_depth_limit(
+    value: &Value,
+    limit: usize,
+) -> std::result::Result<(), &'static str> {
+    fn check(value: &Value, depth: usize, limit: usize) -> std::result::Result<(), &'static str> {
+        match value {
+            Value::Array(items) => {
+                let next = depth + 1;
+                if next > limit {
+                    return Err("JSON value exceeds maximum nesting depth");
+                }
+                for item in items {
+                    check(item, next, limit)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => {
+                let next = depth + 1;
+                if next > limit {
+                    return Err("JSON value exceeds maximum nesting depth");
+                }
+                for item in map.values() {
+                    check(item, next, limit)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    check(value, 0, limit)
+}
+
+/// Rejects new JSON values nested deeper than [`MAX_JSON_DEPTH`] without allocating.
+pub(crate) fn check_json_depth(value: &Value) -> std::result::Result<(), &'static str> {
+    check_json_depth_limit(value, MAX_JSON_DEPTH)
+}
+
+pub(crate) fn check_response_depth_limit(
+    response: &ModelResponse,
+    limit: usize,
+) -> std::result::Result<(), &'static str> {
+    if let Some(output) = &response.output {
+        check_json_depth_limit(output, limit)?;
+    }
+    for call in &response.tools {
+        check_json_depth_limit(&call.arguments, limit)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_response_depth(
+    response: &ModelResponse,
+) -> std::result::Result<(), &'static str> {
+    check_response_depth_limit(response, MAX_JSON_DEPTH)
+}
+
+pub(crate) fn classify_value_depth(value: &Value) -> Result<PersistedDepth> {
+    if check_json_depth_limit(value, MAX_COMPAT_JSON_DEPTH).is_ok() {
+        return Ok(PersistedDepth::FastSafe);
+    }
+    check_json_depth_limit(value, MAX_SERDE_JSON_DEPTH).map_err(Error::input)?;
+    Ok(PersistedDepth::VerifyEnvelope)
+}
+
+pub(crate) fn classify_response_depth(response: &ModelResponse) -> Result<PersistedDepth> {
+    if check_response_depth_limit(response, MAX_COMPAT_JSON_DEPTH).is_ok() {
+        return Ok(PersistedDepth::FastSafe);
+    }
+    check_response_depth_limit(response, MAX_SERDE_JSON_DEPTH).map_err(Error::input)?;
+    Ok(PersistedDepth::VerifyEnvelope)
+}
+
+pub(crate) fn classify_entry_depth(entry: &HistoryEntry) -> Result<PersistedDepth> {
+    match entry {
+        HistoryEntry::Input(value) => classify_value_depth(value),
+        HistoryEntry::Steering { .. } | HistoryEntry::Compaction { .. } => {
+            Ok(PersistedDepth::FastSafe)
+        }
+        HistoryEntry::Exchange { response, results } => {
+            let mut depth = classify_response_depth(response)?;
+            for result in results {
+                depth = depth.merge(classify_value_depth(&result.value)?);
+            }
+            Ok(depth)
+        }
+    }
+}
+
+pub(crate) fn classify_operation_depth(op: &Operation) -> Result<PersistedDepth> {
+    let mut depth = classify_value_depth(&op.call.arguments)?
+        .merge(classify_value_depth(&op.spec.input_schema)?);
+    if let OperationStatus::Complete(result) = &op.status {
+        depth = depth.merge(classify_value_depth(&result.value)?);
+    }
+    Ok(depth)
+}
+
+pub(crate) fn classify_progress_depth(
+    phase: &Phase,
+    pending_response: Option<&ModelResponse>,
+    operations: &[Operation],
+) -> Result<PersistedDepth> {
+    let mut depth = match phase {
+        Phase::Settled(Settlement::Completed(value)) => classify_value_depth(value)?,
+        _ => PersistedDepth::FastSafe,
+    };
+    if let Some(response) = pending_response {
+        depth = depth.merge(classify_response_depth(response)?);
+    }
+    for op in operations {
+        depth = depth.merge(classify_operation_depth(op)?);
+    }
+    Ok(depth)
+}
+
+/// Verifies that an encoded JSON envelope whose values already passed the 128-level recursion
+/// guard deserializes cleanly under `serde_json`'s default recursion limit.
+pub(crate) fn verify_persisted_envelope<T: serde::de::DeserializeOwned>(
+    encoded: &str,
+) -> Result<()> {
+    serde_json::from_str::<T>(encoded)
+        .map(|_| ())
+        .map_err(|_| Error::input("JSON value exceeds maximum nesting depth"))
+}
+
+/// Encodes `value` as JSON and, when `depth` requires envelope verification (113..=128 levels),
+/// verifies that the serialized text decodes back into `T` within `serde_json`'s recursion limit.
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) fn encode_checked<T: serde::de::DeserializeOwned>(
+    value: &impl Serialize,
+    depth: PersistedDepth,
+) -> Result<String> {
+    let encoded = serde_json::to_string(value).map_err(Error::storage)?;
+    if depth.needs_verify() {
+        verify_persisted_envelope::<T>(&encoded)?;
+    }
+    Ok(encoded)
+}
+
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) fn encode_checked_value(value: &Value) -> Result<String> {
+    encode_checked::<Value>(value, classify_value_depth(value)?)
+}
+
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) fn encode_checked_entry(entry: &HistoryEntry) -> Result<String> {
+    encode_checked::<HistoryEntry>(entry, classify_entry_depth(entry)?)
+}
+
+#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+pub(crate) fn encode_checked_operation(op: &Operation) -> Result<String> {
+    encode_checked::<Operation>(op, classify_operation_depth(op)?)
+}
+
+/// Points every local `$ref` in schema positions of `schema` at `prefix`, removing root `$schema`
+/// (and root `$id` when `strip_root_id` is set) while leaving property names, data keywords
+/// (`const`, `enum`, `default`, `examples`), and nested `$id` resource roots untouched.
+#[cfg(any(feature = "openai", feature = "mcp"))]
+pub(crate) fn rebase_schema(schema: &mut Value, prefix: &str, strip_root_id: bool) {
+    fn walk(schema: &mut Value, prefix: &str, root: bool, strip_root_id: bool) {
+        let Some(fields) = schema.as_object_mut() else {
+            return;
+        };
+        if root {
+            fields.remove("$schema");
+            if strip_root_id {
+                fields.remove("$id");
+            }
+        } else if fields.contains_key("$id") {
+            // A nested `$id` introduces a new resource root; its local refs are relative to it.
+            return;
+        }
+        if let Some(Value::String(reference)) = fields.get_mut("$ref")
+            && (reference == "#" || reference.starts_with("#/"))
+        {
+            reference.insert_str(1, prefix);
+        }
+        for key in [
+            "not",
+            "if",
+            "then",
+            "else",
+            "additionalProperties",
+            "additionalItems",
+            "contains",
+            "propertyNames",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contentSchema",
+        ] {
+            if let Some(child) = fields.get_mut(key) {
+                walk(child, prefix, false, strip_root_id);
+            }
+        }
+        if let Some(items) = fields.get_mut("items") {
+            match items {
+                Value::Object(_) => walk(items, prefix, false, strip_root_id),
+                Value::Array(list) => list
+                    .iter_mut()
+                    .for_each(|child| walk(child, prefix, false, strip_root_id)),
+                _ => {}
+            }
+        }
+        for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+            if let Some(Value::Array(list)) = fields.get_mut(key) {
+                for child in list {
+                    walk(child, prefix, false, strip_root_id);
+                }
+            }
+        }
+        for key in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+        ] {
+            if let Some(Value::Object(map)) = fields.get_mut(key) {
+                for child in map.values_mut() {
+                    walk(child, prefix, false, strip_root_id);
+                }
+            }
+        }
+        if let Some(Value::Object(map)) = fields.get_mut("dependencies") {
+            for child in map.values_mut() {
+                if child.is_object() {
+                    walk(child, prefix, false, strip_root_id);
+                }
+            }
+        }
+    }
+    walk(schema, prefix, true, strip_root_id);
+}
+
+/// Validates retained `prior_context`: uses the zero-allocation 112-level fast path for normal
+/// data, rejects > 128 levels immediately without serializing, and for rare 113..=128 legacy
+/// entries verifies that the actual `Vec<HistoryEntry>` envelope deserializes cleanly under
+/// `serde_json`'s default recursion limit.
+pub(crate) fn check_prior_context_envelope(entries: &[HistoryEntry]) -> Result<()> {
+    let mut depth = PersistedDepth::FastSafe;
+    for entry in entries {
+        depth = depth.merge(classify_entry_depth(entry)?);
+    }
+    if depth.needs_verify() {
+        let encoded = serde_json::to_string(entries).map_err(Error::input)?;
+        verify_persisted_envelope::<Vec<HistoryEntry>>(&encoded)?;
+    }
+    Ok(())
+}
 /// Identifies a run: a random UUID assigned when the run is accepted.
 pub type RunId = Uuid;
 /// Bounds on one run, set with [`AgentBuilder::limits`](crate::AgentBuilder::limits). Start from
@@ -27,6 +312,7 @@ pub type RunId = Uuid;
 /// run it accepts, so a stored run resumes only under the limits it was accepted with. Times are
 /// held in whole milliseconds because that is how they are recorded.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[must_use]
 #[non_exhaustive]
 pub struct Limits {
     /// Model calls per run, counting every attempt. The run stops with
@@ -198,7 +484,7 @@ pub struct ToolCall {
 /// # use agent_rs::{ModelResponse, TokenUsage};
 /// let response = ModelResponse::final_output(json!("done")).with_usage(TokenUsage::new(12, 3));
 /// ```
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ModelResponse {
     /// The run's output, checked against the agent's output type, or `None` for a tool turn.
@@ -208,6 +494,57 @@ pub struct ModelResponse {
     pub tools: Vec<ToolCall>,
     /// What the turn consumed. Defaults to zero.
     pub usage: TokenUsage,
+}
+impl Serialize for ModelResponse {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Preserve the existing wire layout for valid responses: final outputs (including
+        // `Some(Value::Null)`) and tool turns both carry `"output"`, while an invalid empty
+        // response (`output: None, tools: []`) omits `"output"` so it never aliases a valid
+        // JSON `null` answer on round-trip.
+        let include_output = self.output.is_some() || !self.tools.is_empty();
+        let mut state =
+            serializer.serialize_struct("ModelResponse", if include_output { 3 } else { 2 })?;
+        if include_output {
+            state.serialize_field("output", &self.output)?;
+        }
+        state.serialize_field("tools", &self.tools)?;
+        state.serialize_field("usage", &self.usage)?;
+        state.end()
+    }
+}
+impl<'de> Deserialize<'de> for ModelResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default, deserialize_with = "deserialize_present_value")]
+            output: Option<Value>,
+            tools: Vec<ToolCall>,
+            usage: TokenUsage,
+        }
+        fn deserialize_present_value<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Option<Value>, D::Error> {
+            Value::deserialize(deserializer).map(Some)
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let output = match wire.output {
+            // A tool turn's `"output": null` means no final output; an empty-tool final turn's
+            // explicit `"output": null` is a valid JSON null answer.
+            Some(Value::Null) if !wire.tools.is_empty() => None,
+            other => other,
+        };
+        Ok(Self {
+            output,
+            tools: wire.tools,
+            usage: wire.usage,
+        })
+    }
 }
 impl ModelResponse {
     /// A final response that settles the run with `value`.
@@ -326,6 +663,7 @@ pub enum Execution {
 /// keeps the spec it was called under: a stored run resumes only if each tool it called still
 /// has an equal spec. Change [`version`](Self::version) whenever the tool's behaviour changes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[must_use]
 #[non_exhaustive]
 pub struct ToolSpec {
     /// The name the model calls the tool by, unique within an agent and 1..=256 bytes.
@@ -673,7 +1011,8 @@ impl RunState {
     ///
     /// Fails with [`Error::NotWaiting`] unless `resolution` matches what that operation waits
     /// for, and with [`Error::Input`] for an input reply or reconciled value larger than
-    /// `max_tool_output_bytes` or a reconciliation for another call.
+    /// `max_tool_output_bytes`, nested deeper than 64 JSON container levels, or targeting another
+    /// call.
     pub fn resolve(&mut self, call_id: &str, resolution: Resolution) -> Result<()> {
         let settled = self.is_terminal();
         let max_bytes = self.limits.max_tool_output_bytes;
@@ -696,6 +1035,7 @@ impl RunState {
             (OperationStatus::Waiting(WaitRequest::Input { .. }), Resolution::Input(value))
                 if !settled =>
             {
+                check_json_depth(&value).map_err(Error::input)?;
                 if encoded_len(&value) > max_bytes {
                     return Err(Error::input("input reply exceeds byte limit"));
                 }
@@ -706,6 +1046,7 @@ impl RunState {
                 })
             }
             (OperationStatus::Unknown { .. }, Resolution::Reconcile(result)) => {
+                check_json_depth(&result.value).map_err(Error::input)?;
                 if result.call_id != call_id || encoded_len(&result.value) > max_bytes {
                     return Err(Error::input(
                         "reconciliation result identity or size is invalid",
@@ -726,7 +1067,8 @@ impl RunState {
 #[non_exhaustive]
 pub enum Resolution {
     /// Answers [`OperationStatus::Approval`]. `true` lets the call run; `false` records the
-    /// error result `{"error":"approval denied"}` for the model without running it.
+    /// error result `{"error":"approval denied"}` for the model without running it. Prefer
+    /// [`Resolution::approve`] and [`Resolution::deny`] for readability.
     Approve(bool),
     /// Answers [`WaitRequest::Input`]: the value becomes the call's result. At most
     /// [`Limits::max_tool_output_bytes`] once encoded.
@@ -734,6 +1076,16 @@ pub enum Resolution {
     /// Answers [`OperationStatus::Unknown`] with what actually happened. The result must name the
     /// call and fit [`Limits::max_tool_output_bytes`]. Allowed after the run settled.
     Reconcile(ToolResult),
+}
+impl Resolution {
+    /// Approves an [`OperationStatus::Approval`] call so it may run.
+    pub fn approve() -> Self {
+        Self::Approve(true)
+    }
+    /// Denies an [`OperationStatus::Approval`] call, recording an approval-denied error result.
+    pub fn deny() -> Self {
+        Self::Approve(false)
+    }
 }
 /// A transient, best-effort progress notification attributed to the run that produced it.
 ///

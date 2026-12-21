@@ -656,3 +656,103 @@ async fn derived_memory_is_labelled_reference_data_with_provenance_on_the_wire()
         "both APIs render derived memory alike"
     );
 }
+
+#[tokio::test]
+async fn http_error_bodies_accept_arrays_scalars_malformed_and_oversized_without_panicking_or_leaking()
+ {
+    let oversized = format!(
+        "{{\"error\":{{\"message\":\"{}local-test-key\"}}}}",
+        "x".repeat(128 * 1024)
+    );
+    let multibyte = serde_json::to_string(&json!({"error": {"message": "é".repeat(500)}})).unwrap();
+    for api in Api::ALL {
+        for body in [
+            "[]".to_string(),
+            "42".to_string(),
+            "\"plain\"".to_string(),
+            "{not json".to_string(),
+            multibyte.clone(),
+            oversized.clone(),
+        ] {
+            let (base, server) =
+                serve_status(api, vec![body], "400 Bad Request", "application/json");
+            let error = match model(api, &base)
+                .stream(request(), CancellationToken::new())
+                .await
+            {
+                Ok(_) => panic!("{api:?}: expected provider error"),
+                Err(error) => error,
+            };
+            assert!(matches!(error, Error::Provider(_)), "{api:?}: {error}");
+            let message = error.to_string();
+            assert!(!message.contains("local-test-key"), "{message}");
+            assert!(message.len() < 1024, "message too long: {}", message.len());
+            server.join().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn output_schema_rebasing_preserves_literal_schema_properties_data_keywords_and_nested_ids() {
+    let custom_schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "$schema": {
+                "type": "string",
+                "const": {"$ref": "#/kept-const"},
+                "default": {"$ref": "#/kept-default"}
+            },
+            "root_ref": {"$ref": "#/$defs/Root"},
+            "nested": {
+                "$id": "https://example.com/nested.json",
+                "$defs": {"Local": {"type": "integer"}},
+                "$ref": "#/$defs/Local"
+            }
+        },
+        "$defs": {
+            "Root": {"type": "string"}
+        }
+    });
+    for api in Api::ALL {
+        let (base, server) = serve(api, vec![api.text("{\"value\":{}}")]);
+        let mut req = request();
+        req.output_schema = Arc::new(custom_schema.clone());
+        let mut stream = model(api, &base)
+            .stream(req, CancellationToken::new())
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        let body = server.join().unwrap().remove(0);
+        let value_schema = match api {
+            Api::Chat => &body["response_format"]["json_schema"]["schema"]["properties"]["value"],
+            Api::Responses => &body["text"]["format"]["schema"]["properties"]["value"],
+        };
+        assert!(
+            value_schema.get("$schema").is_none(),
+            "{api:?}: {value_schema}"
+        );
+        assert_eq!(
+            value_schema["properties"]["$schema"]["const"],
+            json!({"$ref": "#/kept-const"}),
+            "{api:?}"
+        );
+        assert_eq!(
+            value_schema["properties"]["$schema"]["default"],
+            json!({"$ref": "#/kept-default"}),
+            "{api:?}"
+        );
+        assert_eq!(
+            value_schema["properties"]["root_ref"]["$ref"],
+            json!("#/properties/value/$defs/Root"),
+            "{api:?}"
+        );
+        assert_eq!(
+            value_schema["properties"]["nested"]["$ref"],
+            json!("#/$defs/Local"),
+            "{api:?}: nested $id resource root must not be rebased"
+        );
+    }
+}

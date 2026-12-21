@@ -266,7 +266,7 @@ const COMPACTION_NOTICE: &str = "The conversation before this point was compacte
 /// The agent's output schema inside the `{"value": O}` envelope both APIs answer with.
 fn output_schema(schema: Arc<Value>) -> Value {
     let mut schema = Arc::unwrap_or_clone(schema);
-    rebase_refs(&mut schema);
+    crate::types::rebase_schema(&mut schema, "/properties/value", false);
     json!({"type":"object", "properties":{"value":schema}, "required":["value"], "additionalProperties":false})
 }
 
@@ -284,25 +284,6 @@ fn output_value(provider: Provider, text: &str) -> Result<Value> {
     object
         .remove("value")
         .ok_or_else(|| provider.error("missing output value"))
-}
-
-// Local schema references are relative to the original schema root, now under value.
-fn rebase_refs(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            fields.remove("$schema");
-            if let Some(Value::String(reference)) = fields.get_mut("$ref")
-                && (reference == "#" || reference.starts_with("#/"))
-            {
-                *reference = format!("#/properties/value{}", &reference[1..]);
-            }
-            for child in fields.values_mut() {
-                rebase_refs(child);
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(rebase_refs),
-        _ => {}
-    }
 }
 
 #[derive(Deserialize)]

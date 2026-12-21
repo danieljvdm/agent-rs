@@ -4,7 +4,7 @@ A resumable agent engine for Rust. One engine runs an agent in memory or as a du
 
 ```toml
 [dependencies]
-agent-rs = "0.1"
+agent-rs = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # For typed tools and typed input or output:
 schemars = "1"
@@ -12,7 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
 
-Requires Rust 1.89 and a Tokio runtime.
+Requires Rust 1.89 and a Tokio runtime with timers enabled (`enable_time`).
 
 ## Quick start
 
@@ -117,7 +117,7 @@ async fn serve(agent: Agent) -> agent_rs::Result<()> {
     let state = host.status(run_id).await?;
     for operation in &state.operations {
         if operation.status == OperationStatus::Approval {
-            host.resolve(run_id, &operation.call.id, Resolution::Approve(true)).await?;
+            host.resolve(run_id, &operation.call.id, Resolution::approve()).await?;
         }
     }
 

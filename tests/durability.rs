@@ -891,6 +891,127 @@ async fn repaired_binding_retries_abandoned_dispatch_behind_an_input_wait() {
     db.close().await.unwrap();
 }
 
+#[test]
+fn scheduler_panic_invalidates_health_and_admission() {
+    // A Tokio runtime without the time driver causes the host's poll sleep to panic.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = Arc::new(MemoryStore::default());
+        let mut host = Host::start(store, final_agent(), options()).unwrap();
+        for _ in 0..32 {
+            if host.health().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(host.health(), Err(Error::Storage(_))));
+        assert!(matches!(
+            host.submit("c", "k", json!(1), None).await,
+            Err(Error::Storage(_))
+        ));
+        assert!(matches!(host.shutdown().await, Err(Error::Storage(_))));
+        assert!(matches!(host.shutdown().await, Err(Error::Storage(_))));
+    });
+}
+
+#[tokio::test]
+async fn host_drain_preserves_record_error_failure() {
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    struct BlockUntilDrainCleanup {
+        started: Notify,
+        cleanup_started: Notify,
+        allow_cleanup: Notify,
+    }
+    #[async_trait]
+    impl Model for BlockUntilDrainCleanup {
+        async fn stream(&self, _: ModelRequest, _: CancellationToken) -> Result<ModelStream> {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+        async fn cleanup(&self, _: RunId) -> Result<()> {
+            self.cleanup_started.notify_one();
+            self.allow_cleanup.notified().await;
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let db = store(&dir).await;
+    let model = Arc::new(BlockUntilDrainCleanup {
+        started: Notify::new(),
+        cleanup_started: Notify::new(),
+        allow_cleanup: Notify::new(),
+    });
+    let agent = Agent::builder("drain-test", model.clone())
+        .instructions("test")
+        .build()
+        .unwrap();
+    let mut host = Host::start(db.clone(), agent, options()).unwrap();
+    host.submit("c", "k", json!(1), None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), model.started.notified())
+        .await
+        .unwrap();
+    // Begin shutdown and wait until model cleanup is active, ensuring the scheduler has exited
+    // its main loop and is draining the in-flight worker task.
+    let mut shutdown = Box::pin(host.shutdown());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut shutdown => panic!("shutdown finished before cleanup: {result:?}"),
+            () = model.cleanup_started.notified() => {}
+        }
+    })
+    .await
+    .unwrap();
+    // Close the backing store before releasing cleanup so the worker's interrupted commit fails
+    // with `Error::Storage` (retryable) and the drain loop's `record_error` also fails.
+    db.close().await.unwrap();
+    model.allow_cleanup.notify_one();
+    let error = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error, Error::Storage(_)), "{error}");
+}
+
+#[tokio::test]
+async fn sqlite_close_is_cancel_safe_and_independent_of_parked_callers() {
+    let dir = TempDir::new().unwrap();
+    let db = store(&dir).await;
+    let id = db
+        .accept(&final_agent(), "c", "k", json!(1), None)
+        .await
+        .unwrap();
+    // Poll a request once so it is enqueued on the worker, then complete a second job so the
+    // first job has finished while its reply waiter stays parked.
+    let mut parked = Box::pin(db.history("a"));
+    assert!(futures::poll!(parked.as_mut()).is_pending());
+    db.history("b").await.unwrap();
+    // Cancel the first close() mid-join, then run concurrent/repeated close() calls while
+    // `parked` is still alive and unpolled.
+    {
+        let mut first_close = Box::pin(db.close());
+        let _ = futures::poll!(first_close.as_mut());
+    }
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(db.close(), db.close())
+    })
+    .await
+    .unwrap();
+    first.unwrap();
+    second.unwrap();
+    // The database file can reopen immediately even before `parked` is dropped or polled again.
+    let reopened = store(&dir).await;
+    assert_eq!(reopened.status(id).await.unwrap().input, json!(1));
+    assert!(parked.await.unwrap().is_empty());
+    assert!(matches!(db.status(id).await, Err(Error::Storage(_))));
+    reopened.close().await.unwrap();
+}
+
 /// The current UTC Unix time in milliseconds, the unit of run expiry and timer waits.
 fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 /// It is part of the agent's [`binding`](crate::Agent::binding), so a stored run resumes only
 /// under the configuration it was accepted with.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[must_use]
 #[non_exhaustive]
 pub struct ModelConfig {
     /// The provider's name for the model. Defaults to `"scripted"`, a placeholder for

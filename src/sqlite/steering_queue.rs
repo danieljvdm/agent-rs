@@ -46,6 +46,7 @@ pub(super) fn queued(tx: &Transaction<'_>, id: &str) -> Result<Vec<(SteeringId, 
 pub(super) fn apply(
     tx: &Transaction<'_>,
     delta: &Delta,
+    conversation: &str,
     queued: Vec<(SteeringId, String)>,
 ) -> Result<(u64, Vec<HistoryEntry>)> {
     if queued.is_empty() {
@@ -56,13 +57,7 @@ pub(super) fn apply(
         .map(|(id, instruction)| HistoryEntry::Steering { id, instruction })
         .collect();
     let encoded = applied.iter().map(encode).collect::<Result<Vec<_>>>()?;
-    let mut writes = insert_history(
-        tx,
-        &delta.id,
-        &delta.conversation,
-        delta.history_len,
-        &encoded,
-    )?;
+    let mut writes = insert_history(tx, &delta.id, conversation, delta.history_len, &encoded)?;
     writes += tx
         .prepare_cached(
             "UPDATE steering SET applied_revision=?2 WHERE run_id=?1 AND applied_revision IS NULL",

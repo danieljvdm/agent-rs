@@ -33,7 +33,10 @@
 //! regardless. JSON is stored as text,
 //! byte for byte; discovery reads the stored `wake_at` and `recover` columns, never JSON.
 use crate::store;
-use crate::types::STATE_VERSION;
+use crate::types::{
+    STATE_VERSION, classify_progress_depth, encode_checked, encode_checked_entry,
+    encode_checked_operation, encode_checked_value,
+};
 use crate::{
     Agent, AttachedChild, Checkpoint, CheckpointPosition, DurableStore, Error, ErrorDetail,
     HistoryEntry, HostSlot, ModelResponse, Operation, ParentRun, Phase, PriorContext, Result,
@@ -59,6 +62,7 @@ use tokio::{
 };
 use tokio_postgres::{Client, Row, Socket, Statement, tls::MakeTlsConnect, types::ToSql};
 pub use tokio_postgres::{Config, NoTls};
+use tokio_util::sync::CancellationToken;
 
 /// The layout version in `store_metadata`. Versions 1 to 3 were pre-release layouts (1 and 2
 /// kept whole states in an `active` table; 3 had no `children` table); they are refused as
@@ -77,6 +81,7 @@ const CONTEXT_PAGE: usize = 64;
 /// let options = PostgresOptions::default().with_operation_timeout(Duration::from_secs(5));
 /// ```
 #[derive(Clone, Debug)]
+#[must_use]
 #[non_exhaustive]
 pub struct PostgresOptions {
     /// Deadline for connecting, for initializing the schema, for each queued job once it
@@ -196,11 +201,48 @@ type Job = Box<dyn FnOnce(Arc<Database>) -> BoxFuture<'static, ()> + Send>;
 type Failure = Arc<Mutex<Option<Arc<Error>>>>;
 
 /// Aborts the connection driver if its owner is dropped: on a cancelled `connect`, a failed
-/// initialization, or runtime shutdown.
-struct ConnectionTask(JoinHandle<std::result::Result<(), tokio_postgres::Error>>);
+/// initialization, or runtime shutdown. Holds `None` once the handle has already completed.
+struct ConnectionTask(Option<JoinHandle<std::result::Result<(), tokio_postgres::Error>>>);
+impl ConnectionTask {
+    fn new(handle: JoinHandle<std::result::Result<(), tokio_postgres::Error>>) -> Self {
+        Self(Some(handle))
+    }
+    /// Awaits the connection task by mutable reference up to `deadline`, clearing the handle on
+    /// completion so it is never polled again, or aborting and joining it once on timeout so it
+    /// is never detached while potentially holding the session advisory lock.
+    async fn finish_within(
+        &mut self,
+        deadline: Duration,
+    ) -> std::result::Result<
+        std::result::Result<std::result::Result<(), tokio_postgres::Error>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    > {
+        let Some(handle) = self.0.as_mut() else {
+            return Ok(Ok(Ok(())));
+        };
+        match timeout(deadline, handle).await {
+            Ok(ended) => {
+                self.0 = None;
+                Ok(ended)
+            }
+            Err(elapsed) => {
+                self.abort_and_join().await;
+                Err(elapsed)
+            }
+        }
+    }
+    async fn abort_and_join(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
 impl Drop for ConnectionTask {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
     }
 }
 
@@ -213,6 +255,7 @@ impl Drop for ConnectionTask {
 /// [`close`](Self::close).
 pub struct PostgresStore {
     sender: Mutex<Option<mpsc::Sender<Job>>>,
+    closing: CancellationToken,
     worker: AsyncMutex<Option<JoinHandle<()>>>,
     /// Why the session ended, once it has failed.
     failure: Failure,
@@ -276,6 +319,7 @@ struct Progress {
 /// Everything one write sends, encoded from a borrow of the caller's state.
 struct Delta {
     id: String,
+    conversation: String,
     revision: i64,
     progress: String,
     settled: bool,
@@ -297,10 +341,29 @@ impl Delta {
         history_from: usize,
         wake_now: bool,
     ) -> Result<Self> {
+        let progress = encode_checked::<Progress>(
+            &ProgressRef::of(state),
+            classify_progress_depth(
+                &state.phase,
+                state.pending_response.as_ref(),
+                &state.operations,
+            )?,
+        )?;
+        let history = state.history[history_from..]
+            .iter()
+            .map(encode_checked_entry)
+            .collect::<Result<Vec<_>>>()?;
+        let mut call_ids = Vec::with_capacity(state.operations.len());
+        let mut operations = Vec::with_capacity(state.operations.len());
+        for op in &state.operations {
+            call_ids.push(op.call.id.clone());
+            operations.push(encode_checked_operation(op)?);
+        }
         Ok(Self {
             id: state.id.to_string(),
+            conversation: state.conversation_id.clone(),
             revision: int(revision)?,
-            progress: encode(&ProgressRef::of(state))?,
+            progress,
             settled: state.is_terminal(),
             wake_at: if wake_now {
                 Some(0)
@@ -310,16 +373,9 @@ impl Delta {
             recover: state.needs_recovery(),
             history_len: int(state.history.len() as u64)?,
             history_from: int(history_from as u64)?,
-            history: state.history[history_from..]
-                .iter()
-                .map(encode)
-                .collect::<Result<_>>()?,
-            call_ids: state
-                .operations
-                .iter()
-                .map(|op| op.call.id.clone())
-                .collect(),
-            operations: state.operations.iter().map(encode).collect::<Result<_>>()?,
+            history,
+            call_ids,
+            operations,
             children: Children::default(),
         })
     }
@@ -374,21 +430,35 @@ impl Children {
                 .map(|(_, len)| len)
                 .filter(|len| *len <= child.history.len())
                 .unwrap_or(0);
+            let progress = encode_checked::<Progress>(
+                &ProgressRef::of(child),
+                classify_progress_depth(
+                    &child.phase,
+                    child.pending_response.as_ref(),
+                    &child.operations,
+                )?,
+            )?;
             let position = int(out.ids.len() as u64 + 1)?;
             out.ids.push(child.id.to_string());
             out.ordinals.push(int(ordinal as u64)?);
             out.call_ids.push(attached.call_id.clone());
             out.conversations.push(child.conversation_id.clone());
             out.revisions.push(int(child.revision)?);
-            out.progress.push(encode(&ProgressRef::of(child))?);
+            out.progress.push(progress);
             out.history_lens.push(int(child.history.len() as u64)?);
             out.history_froms.push(int(from as u64)?);
             let whole = known.is_none();
+            let (binding, input) = if whole {
+                (
+                    Some(encode_checked_value(&child.binding)?),
+                    Some(encode_checked_value(&child.input)?),
+                )
+            } else {
+                (None, None)
+            };
             out.agent_ids.push(whole.then(|| child.agent_id.clone()));
-            out.bindings
-                .push(whole.then(|| encode(&child.binding)).transpose()?);
-            out.inputs
-                .push(whole.then(|| encode(&child.input)).transpose()?);
+            out.bindings.push(binding);
+            out.inputs.push(input);
             out.limits
                 .push(whole.then(|| encode(&child.limits)).transpose()?);
             out.expires_at
@@ -396,12 +466,12 @@ impl Children {
             for (ordinal, entry) in child.history.iter().enumerate().skip(from) {
                 out.entry_children.push(position);
                 out.entry_ordinals.push(int(ordinal as u64)?);
-                out.entries.push(encode(entry)?);
+                out.entries.push(encode_checked_entry(entry)?);
             }
             for op in &child.operations {
                 out.operation_children.push(position);
                 out.operation_call_ids.push(op.call.id.clone());
-                out.operations.push(encode(op)?);
+                out.operations.push(encode_checked_operation(op)?);
             }
         }
         Ok(out)
@@ -579,6 +649,7 @@ WITH cp AS (
         last_error = CASE WHEN $10::bool THEN NULL ELSE last_error END
     WHERE run_id = $1::text AND generation = $2::int8 AND revision = $3::int8
         AND ($11::bool OR NOT settled) AND history_len BETWEEN $12::int8 AND $5::int8
+        AND conversation = $16::text
     RETURNING run_seq, conversation),
 h AS (
     INSERT INTO $schema.history (run_id, ordinal, conversation, run_seq, entry)
@@ -595,35 +666,28 @@ op AS (
         WHERE o.operation <> excluded.operation
     RETURNING 1)
 SELECT (SELECT count(*) FROM cp), (SELECT count(*) FROM h), (SELECT count(*) FROM op)";
-/// `WRITE` for a delta that changed children: the root's parts are the same, and its fence also
-/// requires every child sent to match how it was encoded. `d` pairs each child sent with its
-/// stored progress row, read from the statement's snapshot: a child with no row is admitted if
-/// its acceptance was sent and its history sent whole; a child whose stored revision equals the
-/// one sent is unchanged and skipped; any other must have a stored history length between its
-/// first entry sent and its new length. Children are written only through the fenced row, so a
-/// refused fence writes no child either. An admitted child gets its acceptance as a `runs` row
-/// and its progress row; a changed child gets its progress updated; both append their new
-/// history and upsert their operations, which first appear at the root's new revision. A
-/// child's history rows carry its root's acceptance sequence: its conversation holds only it.
-/// The last two columns classify children for a refusal: those whose stored history is longer
-/// than the one sent, and every child that does not match.
 const WRITE_CHILDREN: &str = "
 WITH d AS (
-    SELECT t.k, t.id, t.ordinal, t.call_id, t.conversation, t.revision, t.progress,
+    SELECT t.k, t.id, t.ordinal, t.call_id,
+        COALESCE(sr.conversation, t.conversation) AS conversation,
+        t.revision, t.progress,
         t.history_len, t.agent_id, t.binding, t.input, t.limits, t.expires_at,
         s.child_id IS NULL AS fresh,
         s.child_id IS NULL OR s.revision <> t.revision AS changed,
         CASE WHEN s.child_id IS NULL THEN t.binding IS NOT NULL AND t.history_from = 0
+            WHEN sr.conversation <> t.conversation THEN false
             WHEN s.revision = t.revision THEN true
             ELSE s.history_len BETWEEN t.history_from AND t.history_len END AS ok,
+        s.child_id IS NOT NULL AND sr.conversation <> t.conversation AS moved,
         s.child_id IS NOT NULL AND s.revision <> t.revision AND s.history_len > t.history_len
             AS shrunk
-    FROM UNNEST($16::text[], $17::int8[], $18::text[], $19::text[], $20::int8[], $21::text[],
-            $22::int8[], $23::int8[], $24::text[], $25::text[], $26::text[], $27::text[],
-            $28::int8[])
+    FROM UNNEST($17::text[], $18::int8[], $19::text[], $20::text[], $21::int8[], $22::text[],
+            $23::int8[], $24::int8[], $25::text[], $26::text[], $27::text[], $28::text[],
+            $29::int8[])
         WITH ORDINALITY AS t(id, ordinal, call_id, conversation, revision, progress,
             history_len, history_from, agent_id, binding, input, limits, expires_at, k)
-    LEFT JOIN $schema.children s ON s.child_id = t.id AND s.root_id = $1::text),
+    LEFT JOIN $schema.children s ON s.child_id = t.id AND s.root_id = $1::text
+    LEFT JOIN $schema.runs sr ON sr.id = s.child_id),
 cp AS (
     UPDATE $schema.checkpoints
     SET revision = $4::int8, history_len = $5::int8, progress = $6::text, settled = $7::bool,
@@ -631,6 +695,7 @@ cp AS (
         last_error = CASE WHEN $10::bool THEN NULL ELSE last_error END
     WHERE run_id = $1::text AND generation = $2::int8 AND revision = $3::int8
         AND ($11::bool OR NOT settled) AND history_len BETWEEN $12::int8 AND $5::int8
+        AND conversation = $16::text
         AND NOT EXISTS (SELECT 1 FROM d WHERE d.ok IS NOT TRUE)
     RETURNING run_seq, conversation),
 h AS (
@@ -650,7 +715,7 @@ op AS (
 cr AS (
     INSERT INTO $schema.runs (id, conversation, idempotency_key, version, agent_id, binding,
         input, limits, expires_at, prior_context)
-    SELECT d.id, d.conversation, d.call_id, $29::int4, d.agent_id, d.binding, d.input,
+    SELECT d.id, d.conversation, d.call_id, $30::int4, d.agent_id, d.binding, d.input,
         d.limits, d.expires_at, '[]'
     FROM cp, d WHERE d.fresh
     RETURNING 1),
@@ -668,7 +733,7 @@ cu AS (
 ch AS (
     INSERT INTO $schema.history (run_id, ordinal, conversation, run_seq, entry)
     SELECT d.id, e.ordinal, d.conversation, cp.run_seq, e.entry
-    FROM cp CROSS JOIN UNNEST($30::int8[], $31::int8[], $32::text[]) AS e(k, ordinal, entry)
+    FROM cp CROSS JOIN UNNEST($31::int8[], $32::int8[], $33::text[]) AS e(k, ordinal, entry)
         JOIN d ON d.k = e.k
     WHERE d.changed
     ON CONFLICT (run_id, ordinal) DO NOTHING
@@ -677,7 +742,7 @@ co AS (
     INSERT INTO $schema.operations AS o (run_id, call_id, first_revision, batch_index,
         operation)
     SELECT d.id, e.call_id, $4::int8, e.i, e.operation
-    FROM cp CROSS JOIN UNNEST($33::int8[], $34::text[], $35::text[])
+    FROM cp CROSS JOIN UNNEST($34::int8[], $35::text[], $36::text[])
             WITH ORDINALITY AS e(k, call_id, operation, i)
         JOIN d ON d.k = e.k
     WHERE d.changed
@@ -688,10 +753,11 @@ SELECT (SELECT count(*) FROM cp), (SELECT count(*) FROM h), (SELECT count(*) FRO
     (SELECT count(*) FROM cr) + (SELECT count(*) FROM cc) + (SELECT count(*) FROM cu)
         + (SELECT count(*) FROM ch) + (SELECT count(*) FROM co),
     (SELECT count(*) FROM d WHERE d.shrunk),
-    (SELECT count(*) FROM d WHERE d.ok IS NOT TRUE)";
+    (SELECT count(*) FROM d WHERE d.ok IS NOT TRUE),
+    (SELECT count(*) FROM d WHERE d.moved)";
 /// Why a write was refused; read only after a refusal.
 const INSPECT: &str = "
-SELECT generation, revision, settled, history_len FROM $schema.checkpoints
+SELECT generation, revision, settled, history_len, conversation FROM $schema.checkpoints
 WHERE run_id = $1::text";
 const DUE: &str = "
 SELECT run_id FROM $schema.checkpoints WHERE wake_at <= $1::int8
@@ -1026,9 +1092,9 @@ async fn accept_on(
     let row = db.query_one(&db.sql.find, &[&conversation, &key]).await?;
     if let Some(id) = get::<Option<&str>>(&row, 0)? {
         let (old_input, old_binding): (&str, &str) = (get(&row, 1)?, get(&row, 2)?);
-        if old_input != encode(&input)?
+        if !store::json_matches(old_input, &input)?
             || get::<Option<i64>>(&row, 3)? != sql_time(expires_at_ms)
-            || old_binding != encode(agent.binding())?
+            || !store::json_matches(old_binding, agent.binding())?
         {
             return Err(Error::IdempotencyConflict);
         }
@@ -1096,7 +1162,7 @@ async fn write_delta(
 ) -> Result<Written> {
     let (generation, revision) = (int(expected.generation)?, int(expected.revision)?);
     let clear_error = clear_error || delta.settled;
-    let root: [&(dyn ToSql + Sync); 15] = [
+    let root: [&(dyn ToSql + Sync); 16] = [
         &delta.id,
         &generation,
         &revision,
@@ -1112,6 +1178,7 @@ async fn write_delta(
         &delta.history,
         &delta.call_ids,
         &delta.operations,
+        &delta.conversation,
     ];
     // A write that changed no child sends the plain statement, unchanged by children.
     let children = &delta.children;
@@ -1147,10 +1214,10 @@ async fn write_delta(
     let (checkpoints, history, operations): (i64, i64, i64) =
         (get(&row, 0)?, get(&row, 1)?, get(&row, 2)?);
     // Children's rows written, children with a longer stored history, children that differ.
-    let (child_writes, shrunk, mismatched): (i64, i64, i64) = if children.is_empty() {
-        (0, 0, 0)
+    let (child_writes, shrunk, mismatched, moved): (i64, i64, i64, i64) = if children.is_empty() {
+        (0, 0, 0, 0)
     } else {
-        (get(&row, 3)?, get(&row, 4)?, get(&row, 5)?)
+        (get(&row, 3)?, get(&row, 4)?, get(&row, 5)?, get(&row, 6)?)
     };
     if checkpoints == 1 {
         let writes = 1 + uint(history)? + uint(operations)? + uint(child_writes)?;
@@ -1162,8 +1229,22 @@ async fn write_delta(
         .query_opt(&db.sql.inspect, &[&delta.id])
         .await?
         .ok_or(Error::NotFound)?;
-    let (stored_generation, stored_revision, settled, stored): (i64, i64, bool, i64) =
-        (get(&row, 0)?, get(&row, 1)?, get(&row, 2)?, get(&row, 3)?);
+    let (stored_generation, stored_revision, settled, stored, stored_conversation): (
+        i64,
+        i64,
+        bool,
+        i64,
+        String,
+    ) = (
+        get(&row, 0)?,
+        get(&row, 1)?,
+        get(&row, 2)?,
+        get(&row, 3)?,
+        get(&row, 4)?,
+    );
+    if stored_conversation != delta.conversation {
+        return Err(Error::input("run conversation is immutable"));
+    }
     if stored_generation != generation || stored_revision != revision || settled && !allow_settled {
         return Err(Error::Stale);
     }
@@ -1176,6 +1257,9 @@ async fn write_delta(
         ));
     }
     // The run itself matched, so its children refused the write.
+    if moved > 0 {
+        return Err(Error::input("child conversation is immutable"));
+    }
     if shrunk > 0 {
         return Err(Error::input("history is append-only"));
     }
@@ -1193,43 +1277,60 @@ fn decoded<T: serde::de::DeserializeOwned>(rows: Vec<Row>) -> Result<Vec<T>> {
     rows.iter().map(|row| decode(get(row, 0)?)).collect()
 }
 
+enum WorkerStop {
+    Drained,
+    ConnectionEnded(Error),
+    JobTimedOut(Error),
+}
+
 /// Drive the session: run queued jobs one at a time until the store closes, the session ends,
 /// or a job outlives its deadline. Never reconnects.
 async fn work(
     database: Database,
     mut connection: ConnectionTask,
     mut receiver: mpsc::Receiver<Job>,
+    closing: CancellationToken,
     deadline: Duration,
     failure: Failure,
 ) {
     let database = Arc::new(database);
-    let stopped: Result<()> = loop {
+    let mut closing_signalled = false;
+    let stopped: WorkerStop = loop {
+        let handle = connection.0.as_mut().expect("connection task active");
         tokio::select! {
             biased;
-            ended = &mut connection.0 => {
+            ended = handle => {
+                // Handle already yielded its output; never poll or abort it again.
+                connection.0 = None;
                 let cause = match ended {
                     Ok(Err(error)) => Error::storage(error),
                     Err(error) => Error::storage(error),
                     Ok(Ok(())) => Error::storage("connection closed"),
                 };
-                break Err(Error::Storage(ErrorDetail::caused_by(
+                break WorkerStop::ConnectionEnded(Error::Storage(ErrorDetail::caused_by(
                     "PostgreSQL ownership session ended", cause,
                 )));
+            }
+            _ = closing.cancelled(), if !closing_signalled => {
+                closing_signalled = true;
+                // Stop accepting new jobs (failing any blocked senders) while draining accepted
+                // work already in the channel.
+                receiver.close();
             }
             job = receiver.recv() => match job {
                 Some(job) => {
                     if timeout(deadline, job(database.clone())).await.is_err() {
-                        break Err(Error::storage(
+                        break WorkerStop::JobTimedOut(Error::storage(
                             "PostgreSQL operation timed out; the store gave up its session",
                         ));
                     }
                 }
-                None => break Ok(()),
+                None => break WorkerStop::Drained,
             }
         }
     };
     let closed = match stopped {
-        Ok(()) => {
+        WorkerStop::Drained => {
             // Drained in order: no job can follow, so release ownership before disconnecting
             // and a successor can take it at once. Dropping the client ends the session.
             let unlocked = timeout(
@@ -1241,7 +1342,7 @@ async fn work(
             )
             .await;
             drop(database);
-            let ended = timeout(deadline, &mut connection.0).await;
+            let ended = connection.finish_within(deadline).await;
             match (unlocked, ended) {
                 (Ok(Ok(_)), Ok(Ok(Ok(())))) => Ok(()),
                 (Err(_), _) | (_, Err(_)) => Err(Error::storage("PostgreSQL close timed out")),
@@ -1250,13 +1351,12 @@ async fn work(
                 (_, Ok(Err(error))) => Err(Error::storage(error)),
             }
         }
-        Err(error) => {
+        WorkerStop::ConnectionEnded(error) | WorkerStop::JobTimedOut(error) => {
             // Record the cause before queued callers see their jobs dropped.
             *failure.lock().expect("PostgreSQL failure lock") = Some(Arc::new(error));
             drop(receiver);
             drop(database);
-            connection.0.abort();
-            let _ = (&mut connection.0).await;
+            connection.abort_and_join().await;
             return;
         }
     };
@@ -1300,7 +1400,7 @@ impl PostgresStore {
             .await
             .map_err(|_| Error::storage("PostgreSQL connection timed out"))?
             .map_err(Error::storage)?;
-        let mut connection = ConnectionTask(tokio::spawn(connection));
+        let mut connection = ConnectionTask::new(tokio::spawn(connection));
         let counters = Arc::new(Counters::default());
         let opened = timeout(deadline, Database::open(client, schema, counters.clone()))
             .await
@@ -1310,22 +1410,24 @@ impl PostgresStore {
             Ok(database) => database,
             Err(error) => {
                 // The client is gone; end the session before reporting.
-                connection.0.abort();
-                let _ = (&mut connection.0).await;
+                connection.abort_and_join().await;
                 return Err(error);
             }
         };
         let (sender, receiver) = mpsc::channel(QUEUE);
+        let closing = CancellationToken::new();
         let failure = Failure::default();
         let worker = crate::telemetry::spawn(work(
             database,
             connection,
             receiver,
+            closing.clone(),
             deadline,
             failure.clone(),
         ));
         Ok(Self {
             sender: Mutex::new(Some(sender)),
+            closing,
             worker: AsyncMutex::new(Some(worker)),
             failure,
             counters,
@@ -1351,6 +1453,7 @@ impl PostgresStore {
             .lock()
             .map_err(|_| Error::storage("PostgreSQL sender lock poisoned"))?
             .take();
+        self.closing.cancel();
         let mut worker = self.worker.lock().await;
         if let Some(handle) = worker.as_mut() {
             // Kept in the mutex until it finishes, so a cancelled close leaves a later close
@@ -1394,8 +1497,11 @@ impl PostgresStore {
             })
         });
         // The job runs even if this caller stops waiting: dropping a future never rolls back
-        // or skips work the store has queued.
-        sender.send(job).await.map_err(|_| self.unavailable())?;
+        // or skips work the store has queued. Drop the sender immediately after enqueue so a
+        // parked waiter never holds the queue open during `close`.
+        let sent = sender.send(job).await;
+        drop(sender);
+        sent.map_err(|_| self.unavailable())?;
         rx.await.map_err(|_| self.unavailable())?
     }
     fn hint(&self, id: RunId, length: Option<usize>) {
@@ -1684,6 +1790,7 @@ impl Drop for PostgresStore {
         if let Ok(sender) = self.sender.get_mut() {
             sender.take();
         }
+        self.closing.cancel();
     }
 }
 
@@ -1975,5 +2082,45 @@ mod tests {
         ] {
             assert!(!valid_schema(invalid), "{invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn connection_task_timeout_aborts_and_joins_parked_connection() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let handle = tokio::spawn(async move {
+            let _flag = flag;
+            std::future::pending::<std::result::Result<(), tokio_postgres::Error>>().await
+        });
+        let mut task = ConnectionTask::new(handle);
+        assert!(task.finish_within(Duration::from_millis(10)).await.is_err());
+        assert!(task.0.is_none());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "timed-out connection task must be aborted and joined, not detached"
+        );
+        // Subsequent abort/drop after timeout or completion must never double-poll.
+        task.abort_and_join().await;
+    }
+
+    #[tokio::test]
+    async fn connection_task_completion_clears_handle_without_double_poll() {
+        let handle = tokio::spawn(async { Ok(()) });
+        let mut task = ConnectionTask::new(handle);
+        assert!(matches!(
+            task.finish_within(Duration::from_secs(1)).await,
+            Ok(Ok(Ok(())))
+        ));
+        assert!(task.0.is_none());
+        task.abort_and_join().await;
     }
 }

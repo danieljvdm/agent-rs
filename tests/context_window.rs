@@ -1378,3 +1378,70 @@ async fn output_room_after_compaction_uses_actual_derived_context_not_policy_cap
     drive(&large_agent, &mut large_state).await;
     assert!(large_model.requests()[0].remaining_tokens < window.reserve_tokens);
 }
+
+#[tokio::test]
+async fn fallback_summary_fits_byte_ceiling_with_earlier_summary_and_multibyte_utf8() {
+    let window = ContextWindow::new(1_024).with_keep_recent_tokens(1);
+    let ceiling = 8 * window.summary_tokens as usize;
+    let model = Script::new(|_, n| {
+        Ok(if n == 1 {
+            ModelResponse::final_output(json!(""))
+        } else {
+            ModelResponse::final_output(json!("ok"))
+        })
+    });
+    let agent = builder(model).context_window(window).build().unwrap();
+    // Case 1: many ASCII inputs without earlier summary.
+    let prior = vec![HistoryEntry::Input(json!("a".repeat(260))); 12];
+    let mut state = agent.new_run("c", json!("q"), &prior, None).unwrap();
+    drive(&agent, &mut state).await;
+    let summary = state
+        .history
+        .iter()
+        .find_map(|e| match e {
+            HistoryEntry::Compaction { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        summary.len() <= ceiling,
+        "fallback is {} bytes, ceiling {ceiling}",
+        summary.len()
+    );
+
+    // Case 2: earlier summary + multi-byte UTF-8 inputs stay within ceiling.
+    let mut prior_with_earlier = vec![HistoryEntry::Compaction {
+        summary: "é".repeat(150),
+        kept: 0,
+    }];
+    prior_with_earlier.extend(vec![HistoryEntry::Input(json!("🦀".repeat(80))); 6]);
+    let model2 = Script::new(|_, n| {
+        Ok(if n == 1 {
+            ModelResponse::final_output(json!(""))
+        } else {
+            ModelResponse::final_output(json!("ok"))
+        })
+    });
+    let agent2 = builder(model2)
+        .context_window(ContextWindow::new(1_024).with_keep_recent_tokens(1))
+        .build()
+        .unwrap();
+    let mut state2 = agent2
+        .new_run("c2", json!("q"), &prior_with_earlier, None)
+        .unwrap();
+    drive(&agent2, &mut state2).await;
+    let summary2 = state2
+        .history
+        .iter()
+        .find_map(|e| match e {
+            HistoryEntry::Compaction { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        summary2.len() <= ceiling,
+        "multibyte fallback is {} bytes, ceiling {ceiling}",
+        summary2.len()
+    );
+    assert!(summary2.contains("Earlier summary:"));
+}

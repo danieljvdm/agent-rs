@@ -133,6 +133,7 @@ pub fn serve(input: impl Read + Send + 'static, mut output: impl Write) -> Resul
 /// interpreter fails the turn. The program's path is not part of the binding, so it may move
 /// between deployments.
 #[derive(Clone, Debug)]
+#[must_use]
 pub struct Subprocess {
     program: PathBuf,
     args: Vec<OsString>,
@@ -173,6 +174,7 @@ impl ScriptRuntime for Subprocess {
         limits: &ScriptLimits,
         cancel: CancellationToken,
     ) -> Result<Box<dyn ScriptSession>> {
+        limits.validate()?;
         let mut session = ProcessSession::spawn(self, limits, cancel)?;
         let reply = session.request(&Request::Start {
             code: code.to_owned(),

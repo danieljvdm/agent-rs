@@ -279,14 +279,15 @@ impl Transport {
 /// [`server_message`] decides what an error may quote from it.
 async fn error_body(mut response: Response) -> Value {
     let mut body = Vec::new();
-    while body.len() < ERROR_BODY_BYTES {
-        match response.chunk().await {
-            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-            _ => break,
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if chunk.len() > ERROR_BODY_BYTES.saturating_sub(body.len()) {
+            return Value::Null;
         }
+        body.extend_from_slice(&chunk);
     }
     let body: Option<Value> = serde_json::from_slice(&body).ok();
-    body.map_or(Value::Null, |mut body| body["error"].take())
+    body.and_then(|mut value| value.as_object_mut()?.remove("error"))
+        .unwrap_or(Value::Null)
 }
 
 /// Whether a provider's `error` says the request does not fit the model's context window.
@@ -331,11 +332,12 @@ pub(super) fn server_message(message: &Value) -> Option<String> {
     if message.len() <= ERROR_MESSAGE_BYTES {
         return Some(message.to_owned());
     }
-    let mut end = ERROR_MESSAGE_BYTES;
+    let ellipsis = '…';
+    let mut end = ERROR_MESSAGE_BYTES.saturating_sub(ellipsis.len_utf8());
     while !message.is_char_boundary(end) {
         end -= 1;
     }
-    Some(format!("{}…", &message[..end]))
+    Some(format!("{}{ellipsis}", &message[..end]))
 }
 
 /// Where a stream's bytes come from.

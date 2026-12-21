@@ -1,7 +1,9 @@
 use crate::compaction::{self, ContextWindow};
 use crate::context::{PriorContext, assemble, encoded_len, pins, suffix_start};
 use crate::steering::Boundary;
-use crate::types::{STATE_VERSION, now_ms};
+use crate::types::{
+    STATE_VERSION, check_json_depth, check_prior_context_envelope, check_response_depth, now_ms,
+};
 use crate::{
     AllowAll, Authorizer, ContextPolicy, Error, ErrorDetail, Execution, HistoryEntry, Limits,
     Model, ModelConfig, ModelEvent, ModelRequest, ModelResponse, Operation, OperationStatus, Phase,
@@ -215,6 +217,7 @@ impl<I, O> Agent<I, O> {
                 }
                 prior.into_entries()
             };
+        check_prior_context_envelope(&prior_context)?;
         Ok(self.accepted(accepted, prior_context, expires_at_ms))
     }
     /// Starts the prior context of a run this agent is about to accept, for a store that reads
@@ -232,6 +235,10 @@ impl<I, O> Agent<I, O> {
     /// Accepts `input` with the prior context collected in `prior`, which must come from this
     /// agent's [`prior_context`](Self::prior_context). Otherwise as [`new_run`](Self::new_run),
     /// except that a newest entry `prior` refused is left out without an error.
+    ///
+    /// Fails with [`Error::Input`] if `input` nests JSON containers deeper than 64 levels, or if
+    /// the retained `prior_context` envelope cannot be decoded within `serde_json`'s recursion
+    /// limit.
     pub fn new_run_from(
         &self,
         conversation_id: impl Into<String>,
@@ -240,7 +247,9 @@ impl<I, O> Agent<I, O> {
         expires_at_ms: Option<u64>,
     ) -> Result<RunState> {
         let accepted = self.check_acceptance(conversation_id.into(), input)?;
-        Ok(self.accepted(accepted, prior.into_entries(), expires_at_ms))
+        let prior_context = prior.into_entries();
+        check_prior_context_envelope(&prior_context)?;
+        Ok(self.accepted(accepted, prior_context, expires_at_ms))
     }
     /// What every acceptance checks before it retains any context: the conversation ID, the
     /// input and the input's history entry.
@@ -250,6 +259,7 @@ impl<I, O> Agent<I, O> {
         input: Value,
     ) -> Result<(String, Value, HistoryEntry)> {
         let definition = &*self.definition;
+        check_json_depth(&input).map_err(Error::input)?;
         (definition.validate_input)(&input).map_err(Error::input)?;
         if conversation_id.is_empty() || conversation_id.len() > 1024 {
             return Err(Error::input("conversation ID must be 1..1024 bytes"));
@@ -348,6 +358,12 @@ impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
     /// }
     /// # Ok(()) }
     /// ```
+    /// Runs an input on `conversation` and returns the final output.
+    ///
+    /// Dropping the returned future signals the in-flight attempt's cancellation token and
+    /// publishes committed entries to `conversation.history`, but cannot await asynchronous
+    /// cleanup. To stop a run with bounded cleanup, pass a [`RunControl`] to [`drive`](Self::drive)
+    /// or [`resume`](Self::resume), signal `cancel` or `shutdown`, and await completion.
     pub async fn run(&self, conversation: &mut Conversation, input: impl Into<I>) -> Result<O> {
         conversation.check_owns_last_run()?;
         if conversation
@@ -359,45 +375,67 @@ impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
         }
         let input = into_json(input.into())?;
         let state = self.new_run(conversation.id(), input, &conversation.history, None)?;
+        conversation.published = Some((state.id, 0));
         conversation.last_run = Some(state);
-        self.resume_from(conversation, RunControl::default(), 0)
-            .await
+        self.resume_from(conversation, RunControl::default()).await
     }
     /// Resume a retained in-memory run after resolving its wait through `last_run`. Ends as
     /// [`run`](Self::run) does.
     pub async fn resume(&self, conversation: &mut Conversation, control: RunControl) -> Result<O> {
-        let old_len = conversation
-            .last_run
-            .as_ref()
-            .ok_or(Error::NotFound)?
-            .history
-            .len();
-        self.resume_from(conversation, control, old_len).await
+        self.resume_from(conversation, control).await
     }
-    async fn resume_from(
-        &self,
-        conversation: &mut Conversation,
-        control: RunControl,
-        old_len: usize,
-    ) -> Result<O> {
+    async fn resume_from(&self, conversation: &mut Conversation, control: RunControl) -> Result<O> {
         conversation.check_owns_last_run()?;
-        let state = conversation.last_run.as_mut().ok_or(Error::NotFound)?;
-        let result = self.drive(state, &MemoryCheckpoint, control).await;
-        conversation
-            .history
-            .extend(state.history[old_len..].iter().cloned());
-        result?;
-        match &state.phase {
-            Phase::Settled(Settlement::Completed(value)) => {
-                O::deserialize(value).map_err(Error::model_output)
-            }
-            Phase::Settled(Settlement::Stopped(reason)) => Err(Error::Stopped(reason.clone())),
-            Phase::Settled(Settlement::Failed(reason)) => {
-                Err(Error::Failed(ErrorDetail::message(reason.clone())))
-            }
-            Phase::Settled(Settlement::Cancelled) => Err(Error::Cancelled),
-            Phase::Ready | Phase::ModelInFlight | Phase::Tools => Err(Error::Waiting),
+        let state = conversation.last_run.take().ok_or(Error::NotFound)?;
+        let published = match conversation.published {
+            Some((id, len)) if id == state.id => len.min(state.history.len()),
+            _ => state.history.len(),
+        };
+        struct Restore<'a> {
+            conversation: &'a mut Conversation,
+            state: Option<RunState>,
+            published: usize,
         }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(state) = self.state.take() {
+                    let from = self.published.min(state.history.len());
+                    self.conversation
+                        .history
+                        .extend(state.history[from..].iter().cloned());
+                    self.conversation.published = Some((state.id, state.history.len()));
+                    self.conversation.last_run = Some(state);
+                }
+            }
+        }
+        let mut restore = Restore {
+            conversation,
+            state: Some(state),
+            published,
+        };
+        let result = self
+            .drive(
+                restore.state.as_mut().expect("state held for drive"),
+                &MemoryCheckpoint,
+                control,
+            )
+            .await;
+        let outcome = match result {
+            Err(error) => Err(error),
+            Ok(()) => match &restore.state.as_ref().expect("state held").phase {
+                Phase::Settled(Settlement::Completed(value)) => {
+                    O::deserialize(value).map_err(Error::model_output)
+                }
+                Phase::Settled(Settlement::Stopped(reason)) => Err(Error::Stopped(reason.clone())),
+                Phase::Settled(Settlement::Failed(reason)) => {
+                    Err(Error::Failed(ErrorDetail::message(reason.clone())))
+                }
+                Phase::Settled(Settlement::Cancelled) => Err(Error::Cancelled),
+                Phase::Ready | Phase::ModelInFlight | Phase::Tools => Err(Error::Waiting),
+            },
+        };
+        drop(restore);
+        outcome
     }
 }
 impl Definition {
@@ -438,14 +476,26 @@ impl Definition {
             .ok_or_else(|| Error::incompatible(format!("tool contract differs: {}", op.call.name)))
     }
 }
+/// Why a compaction summary call was triggered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactionTrigger {
+    /// The estimated prompt reached the context window's compaction threshold.
+    Threshold,
+    /// The provider rejected the turn as too large, so the compaction cuts deeper.
+    ProviderOverflow,
+}
+impl CompactionTrigger {
+    fn is_forced(self) -> bool {
+        matches!(self, Self::ProviderOverflow)
+    }
+}
 /// What one model call is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     /// A turn of the conversation.
     Chat,
-    /// The summary request of a compaction: `true` when the provider rejected the turn as too
-    /// large, which cuts deeper than the estimate alone would.
-    Compact(bool),
+    /// The summary request of a compaction.
+    Compact(CompactionTrigger),
 }
 /// What one operation runs: a tool, or a delegation to a child agent.
 #[derive(Clone, Copy)]
@@ -605,6 +655,9 @@ where
         if id.is_empty() || id.len() > 256 {
             return Err(Error::config("agent ID must be 1..256 bytes"));
         }
+        if config.temperature.is_some_and(|t| !t.is_finite()) {
+            return Err(Error::config("model temperature must be finite"));
+        }
         if limits.max_parallel_tools == 0
             || limits.max_response_bytes == 0
             || limits.max_tool_output_bytes == 0
@@ -672,7 +725,9 @@ where
             context_window,
             binding: Arc::default(),
         };
-        definition.binding = Arc::new(definition.compose_binding());
+        let binding = definition.compose_binding();
+        check_json_depth(&binding).map_err(Error::config)?;
+        definition.binding = Arc::new(binding);
         Ok(Agent {
             definition: Arc::new(definition),
             types: PhantomData,
@@ -712,8 +767,11 @@ where
 /// completion never leaves a child unsettled; and no child's history ever receives an
 /// instruction. Child work adds no exception to the list above.
 ///
-/// The engine checks every commit against this list and reports any other change as
-/// [`Error::Storage`].
+/// `Checkpoint` is a trusted persistence boundary in `0.2.x` because `commit` borrows
+/// `&mut RunState`. The engine verifies revision advancement, phase/outcome, current-batch
+/// fields, and append-only history length/steering entries after each commit without re-hashing
+/// earlier retained history, and reports violations as [`Error::Storage`]; custom
+/// implementations must still uphold this contract and leave earlier history untouched.
 #[async_trait]
 pub trait Checkpoint: Send + Sync {
     /// Persists `state` as the run's new checkpoint and advances `state.revision`.
@@ -740,6 +798,7 @@ impl Checkpoint for MemoryCheckpoint {
 /// let control = RunControl::default().with_cancel(cancel.clone());
 /// ```
 #[derive(Clone, Default)]
+#[must_use]
 #[non_exhaustive]
 pub struct RunControl {
     /// Cancelling it settles the run as [`Settlement::Cancelled`], interrupting the work in
@@ -788,6 +847,8 @@ pub struct Conversation {
     /// `resume` fail with [`Error::Input`] if it belongs to another conversation ID.
     pub last_run: Option<RunState>,
     id: ConversationId,
+    /// Last run ID and number of its history entries already appended to `history`.
+    published: Option<(RunId, usize)>,
 }
 impl Conversation {
     /// An empty conversation named `id`, which must be 1..=1024 bytes for a run to start.
@@ -796,6 +857,7 @@ impl Conversation {
             history: Vec::new(),
             last_run: None,
             id: ConversationId::Named(id.into()),
+            published: None,
         }
     }
     /// A conversation with a fresh, unique ID that continues from `history`, with no run in
@@ -805,6 +867,7 @@ impl Conversation {
             history,
             last_run: None,
             id: ConversationId::default(),
+            published: None,
         }
     }
     /// The conversation ID every run of it records. It never changes.
@@ -920,8 +983,13 @@ impl Definition {
                             .await;
                         }
                         if self.compaction_due(state) {
-                            self.model_turn(state, checkpoint, &control, Turn::Compact(false))
-                                .await
+                            self.model_turn(
+                                state,
+                                checkpoint,
+                                &control,
+                                Turn::Compact(CompactionTrigger::Threshold),
+                            )
+                            .await
                         } else {
                             match self
                                 .model_turn(state, checkpoint, &control, Turn::Chat)
@@ -937,7 +1005,7 @@ impl Definition {
                                         state,
                                         checkpoint,
                                         &control,
-                                        Turn::Compact(true),
+                                        Turn::Compact(CompactionTrigger::ProviderOverflow),
                                     )
                                     .await
                                 }
@@ -1103,10 +1171,10 @@ impl Definition {
                 gen_ai.usage.input_tokens = Empty, gen_ai.usage.output_tokens = Empty,
                 response_bytes = Empty, time_to_first_delta_ms = Empty, outcome = Empty, error.type = Empty
             ),
-            Turn::Compact(forced) => tracing::info_span!("compact",
+            Turn::Compact(trigger) => tracing::info_span!("compact",
                 otel.name = %format_args!("compact {}", self.config.model), otel.kind = "client",
                 gen_ai.operation.name = "chat", gen_ai.request.model = %self.config.model,
-                turn = model_turn, forced, summarized = Empty,
+                turn = model_turn, forced = trigger.is_forced(), summarized = Empty,
                 gen_ai.usage.input_tokens = Empty, gen_ai.usage.output_tokens = Empty,
                 response_bytes = Empty, time_to_first_delta_ms = Empty, outcome = Empty, error.type = Empty
             ),
@@ -1132,10 +1200,13 @@ impl Definition {
             commit(checkpoint, state, control).await?;
             let started = Instant::now();
             let operation_cancel = CancellationToken::new();
+            let _cancel_guard = operation_cancel.clone().drop_guard();
             let outcome = {
                 let future = async {
-                    let window = self.context_window.as_ref();
-                    let estimate = self.estimate(state);
+                    let window = self
+                        .context_window
+                        .as_ref()
+                        .map(|window| (window, self.estimate(state)));
                     // Assemble context after the dispatch checkpoint and inside the operation's
                     // deadline, so the checkpoint can contribute history and preparation is bounded.
                     let (mut history, derived_context, derived_bytes) =
@@ -1149,7 +1220,8 @@ impl Definition {
                     // What it sends is the start of the turn's own context, so a provider's
                     // prefix cache serves it.
                     let summary = match (turn, window) {
-                        (Turn::Compact(forced), Some(window)) => {
+                        (Turn::Compact(trigger), Some((window, estimate))) => {
+                            let forced = trigger.is_forced();
                             let floor = (self.cut(state, forced))
                                 .ok_or_else(|| Error::context("nothing is left to compact"))?;
                             let kept = (state.prior_context.iter().chain(&state.history))
@@ -1164,13 +1236,7 @@ impl Definition {
                                 window.summary_context_bytes(estimate.density, overhead, forced);
                             // Its oldest entries are left out if even that does not fit, after
                             // the earlier summary it must carry forward.
-                            let first = usize::from(matches!(
-                                history.first(),
-                                Some(HistoryEntry::Compaction { .. })
-                            ));
-                            while history.len() > first + 1 && encoded_len(&history) > max_bytes {
-                                history.remove(first);
-                            }
+                            let first = trim_summary_history(&mut history, max_bytes);
                             if history.len() <= first {
                                 return Err(Error::context("nothing to summarize"));
                             }
@@ -1200,7 +1266,7 @@ impl Definition {
                             output_schema = Arc::new(json!({"type": "string"}));
                         }
                     }
-                    if let Some(window) = window {
+                    if let Some((window, estimate)) = window {
                         let request_estimate = estimate.without_unused_derived(unused_derived);
                         // A summary request's context may have been cut, so it is measured as
                         // sent, and it never needs more than the longest summary that is used.
@@ -1345,7 +1411,7 @@ impl Definition {
                 }
                 WorkOutcome::TimedOut => Err(Error::provider("model operation timed out")),
             };
-            if let Turn::Compact(forced) = turn {
+            if let Turn::Compact(trigger) = turn {
                 if is_expired(state) {
                     return settle(
                         self,
@@ -1359,7 +1425,8 @@ impl Definition {
                 cleanup
                     .map_err(|_| Error::provider("model cleanup timed out"))?
                     .map_err(provider_error)?;
-                let summarized = self.record_compaction(state, forced, response_result)?;
+                let summarized =
+                    self.record_compaction(state, trigger.is_forced(), response_result)?;
                 span.record("summarized", summarized);
                 if (state.usage.input_tokens).saturating_add(state.usage.output_tokens)
                     > state.limits.max_tokens
@@ -1394,7 +1461,7 @@ impl Definition {
             cleanup
                 .map_err(|_| Error::provider("model cleanup timed out"))?
                 .map_err(provider_error)?;
-            self.validate_response(&response, state)?;
+            let checked = self.validate_response(&response, state)?;
             if state
                 .usage
                 .input_tokens
@@ -1410,49 +1477,53 @@ impl Definition {
                 )
                 .await;
             }
-            if let Some(output) = &response.output {
-                (self.validate_output)(output).map_err(Error::model_output)?;
-                state.history.push(HistoryEntry::Exchange {
-                    response: response.clone(),
-                    results: vec![],
-                });
-                state.pending_response = None;
-                return settle(
-                    self,
-                    checkpoint,
-                    state,
-                    control,
-                    Settlement::Completed(output.clone()),
-                )
-                .await;
+            match checked {
+                CheckedResponse::Final(output) => {
+                    (self.validate_output)(output).map_err(Error::model_output)?;
+                    let output = output.clone();
+                    state.history.push(HistoryEntry::Exchange {
+                        response,
+                        results: vec![],
+                    });
+                    state.pending_response = None;
+                    return settle(
+                        self,
+                        checkpoint,
+                        state,
+                        control,
+                        Settlement::Completed(output),
+                    )
+                    .await;
+                }
+                CheckedResponse::Tools(calls) => {
+                    state.operations = calls
+                        .iter()
+                        .map(|call| {
+                            let spec = self
+                                .work(&call.name)
+                                .expect("validated call")
+                                .spec()
+                                .clone();
+                            let status = if spec.requires_approval {
+                                OperationStatus::Approval
+                            } else {
+                                OperationStatus::Pending
+                            };
+                            Operation {
+                                call: call.clone(),
+                                spec,
+                                idempotency_key: format!(
+                                    "{}:{}:{}",
+                                    state.id, state.usage.model_calls, call.id
+                                ),
+                                status,
+                            }
+                        })
+                        .collect();
+                    state.phase = Phase::Tools;
+                    commit(checkpoint, state, control).await
+                }
             }
-            state.operations = response
-                .tools
-                .iter()
-                .map(|call| {
-                    let spec = self
-                        .work(&call.name)
-                        .expect("validated call")
-                        .spec()
-                        .clone();
-                    let status = if spec.requires_approval {
-                        OperationStatus::Approval
-                    } else {
-                        OperationStatus::Pending
-                    };
-                    Operation {
-                        call: call.clone(),
-                        spec,
-                        idempotency_key: format!(
-                            "{}:{}:{}",
-                            state.id, state.usage.model_calls, call.id
-                        ),
-                        status,
-                    }
-                })
-                .collect();
-            state.phase = Phase::Tools;
-            commit(checkpoint, state, control).await
         }
         .instrument(span.clone())
         .await;
@@ -1513,38 +1584,46 @@ impl Definition {
         Ok(summarized)
     }
 
-    fn validate_response(&self, response: &ModelResponse, state: &RunState) -> Result<()> {
-        if response.output.is_some() == !response.tools.is_empty() {
-            return Err(Error::model_output(
-                "model response must contain either final output or at least one tool call",
-            ));
-        }
-        if response.tools.len() > state.limits.max_tool_calls as usize {
-            return Err(Error::model_output("tool batch exceeds call limit"));
-        }
-        let mut ids: HashSet<&str> = state
-            .history
-            .iter()
-            .filter_map(|entry| match entry {
-                HistoryEntry::Exchange { response, .. } => {
-                    Some(response.tools.iter().map(|call| call.id.as_str()))
+    fn validate_response<'a>(
+        &self,
+        response: &'a ModelResponse,
+        state: &RunState,
+    ) -> Result<CheckedResponse<'a>> {
+        check_response_depth(response).map_err(Error::model_output)?;
+        match (&response.output, response.tools.as_slice()) {
+            (Some(output), []) => Ok(CheckedResponse::Final(output)),
+            (None, tools) if !tools.is_empty() => {
+                if tools.len() > state.limits.max_tool_calls as usize {
+                    return Err(Error::model_output("tool batch exceeds call limit"));
                 }
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        for call in &response.tools {
-            if call.id.is_empty() || call.id.len() > 256 || !ids.insert(call.id.as_str()) {
-                return Err(Error::model_output(
-                    "tool call IDs must be unique and 1..256 bytes",
-                ));
+                let mut ids: HashSet<&str> = state
+                    .history
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        HistoryEntry::Exchange { response, .. } => {
+                            Some(response.tools.iter().map(|call| call.id.as_str()))
+                        }
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                for call in tools {
+                    if call.id.is_empty() || call.id.len() > 256 || !ids.insert(call.id.as_str()) {
+                        return Err(Error::model_output(
+                            "tool call IDs must be unique and 1..256 bytes",
+                        ));
+                    }
+                    let Some(work) = self.work(&call.name) else {
+                        return Err(Error::model_output(format!("unknown tool {}", call.name)));
+                    };
+                    work.validate(&call.arguments)?;
+                }
+                Ok(CheckedResponse::Tools(tools))
             }
-            let Some(work) = self.work(&call.name) else {
-                return Err(Error::model_output(format!("unknown tool {}", call.name)));
-            };
-            work.validate(&call.arguments)?;
+            _ => Err(Error::model_output(
+                "model response must contain either final output or at least one tool call",
+            )),
         }
-        Ok(())
     }
     async fn tool_batch(
         &self,
@@ -1755,8 +1834,10 @@ impl Definition {
         in_flight: &mut FuturesUnordered<F>,
     ) -> Vec<Admitted> {
         let mut admitted = Vec::new();
-        let slots =
-            state.limits.max_parallel_tools + self.subagents.as_ref().map_or(0, |s| s.max_parallel);
+        let slots = state
+            .limits
+            .max_parallel_tools
+            .saturating_add(self.subagents.as_ref().map_or(0, |s| s.max_parallel));
         while window.open && !window.sequential && window.running + admitted.len() < slots {
             let Some(index) =
                 (window.next..state.operations.len()).find(|&i| window.startable(state, i))
@@ -1879,7 +1960,7 @@ impl Definition {
             return Admission::Stop;
         }
         if let Some(subagent) = delegation {
-            return subagent::admit(state, window, index, subagent, deadline);
+            return subagent::admit(self, state, window, index, subagent, admitted, deadline);
         }
         let Work::Tool(tool) = work else {
             unreachable!("a delegation was admitted above")
@@ -1888,6 +1969,9 @@ impl Definition {
         let Some(deadline) = window.cover(state) else {
             return Admission::Full;
         };
+        if state.usage.tool_calls >= state.limits.max_tool_calls {
+            return Admission::Full;
+        }
         let op = &mut state.operations[index];
         let previous = std::mem::replace(&mut op.status, OperationStatus::Dispatched);
         state.usage.tool_calls += 1;
@@ -1944,25 +2028,34 @@ async fn finish_tool_batch(
     {
         return Ok(());
     }
-    let result = |op: &Operation| match &op.status {
-        OperationStatus::Complete(result) => result.clone(),
-        _ => unreachable!(),
-    };
+    if state.pending_response.is_none() {
+        return Err(Error::input("tool batch has no model response"));
+    }
     let effect = |op: &Operation| op.spec.retry != RetryPolicy::ReadOnly;
     let mut left = budget.map(|budget| {
         let effects: usize = (state.operations.iter())
             .filter(|op| effect(op))
-            .map(|op| encoded_len(&result(op).value))
+            .map(|op| match &op.status {
+                OperationStatus::Complete(result) => encoded_len(&result.value),
+                _ => unreachable!(),
+            })
             .sum();
         budget.saturating_sub(effects)
     });
-    let results = (state.operations.iter())
+    let response = state
+        .pending_response
+        .take()
+        .expect("checked pending_response above");
+    let results = (state.operations.drain(..))
         .map(|op| {
-            let result = result(op);
+            let is_effect = effect(&op);
+            let OperationStatus::Complete(result) = op.status else {
+                unreachable!()
+            };
             let (Some(budget), Some(left)) = (budget, left.as_mut()) else {
                 return result;
             };
-            if effect(op) {
+            if is_effect {
                 return result;
             }
             let bytes = encoded_len(&result.value);
@@ -1971,7 +2064,7 @@ async fn finish_tool_batch(
                 return result;
             }
             ToolResult {
-                call_id: result.call_id.clone(),
+                call_id: result.call_id,
                 value: Value::String(format!(
                     "the call finished, but its output of {bytes} bytes was not kept: the tool \
                      outputs of one turn may total {budget} bytes in this context window, and \
@@ -1981,16 +2074,49 @@ async fn finish_tool_batch(
             }
         })
         .collect();
-    let response = state
-        .pending_response
-        .take()
-        .ok_or_else(|| Error::input("tool batch has no model response"))?;
     state
         .history
         .push(HistoryEntry::Exchange { response, results });
-    state.operations.clear();
     state.phase = Phase::Ready;
     commit(checkpoint, state, control).await
+}
+
+/// Drops oldest entries after any leading compaction so the remaining JSON array fits
+/// `max_bytes`, keeping at least the leading compaction (if any) and the final entry. Returns the
+/// index of the first droppable entry (0 or 1).
+fn trim_summary_history(history: &mut Vec<HistoryEntry>, max_bytes: usize) -> usize {
+    let first = usize::from(matches!(
+        history.first(),
+        Some(HistoryEntry::Compaction { .. })
+    ));
+    if history.len() <= first + 1 {
+        return first;
+    }
+    let last = history.len() - 1;
+    let mut bytes = 2_usize
+        .saturating_add(if first == 1 {
+            encoded_len(&history[0]).saturating_add(1)
+        } else {
+            0
+        })
+        .saturating_add(encoded_len(&history[last]));
+    let mut keep_from = last;
+    if bytes <= max_bytes {
+        for index in (first..last).rev() {
+            let next = bytes
+                .saturating_add(encoded_len(&history[index]))
+                .saturating_add(1);
+            if next > max_bytes {
+                break;
+            }
+            bytes = next;
+            keep_from = index;
+        }
+    }
+    if keep_from > first {
+        history.drain(first..keep_from);
+    }
+    first
 }
 /// Not yet started in this process: never dispatched, or dispatched before a crash and safe to retry.
 fn is_runnable(op: &Operation) -> bool {
@@ -2408,6 +2534,7 @@ async fn execute(work: ToolExecution<'_>, mut trace: impl ExecutionTrace) -> Fin
         control,
         cleanup_ms,
     } = work;
+    let _cancel_guard = context.cancel.clone().drop_guard();
     let outcome = run_work(tool.execute(arguments, context.clone()), deadline, control).await;
     trace.finished(&outcome, tool.spec());
     context.cancel.cancel();
@@ -2508,10 +2635,12 @@ fn output_status(
     };
     Ok(match output {
         ToolOutput::Complete(value) => {
+            check_json_depth(&value).map_err(str::to_owned)?;
             let bytes = fits(encoded_len(&value))?;
             (result(value, false), bytes)
         }
         ToolOutput::Failed(value) => {
+            check_json_depth(&value).map_err(str::to_owned)?;
             let bytes = fits(encoded_len(&value))?;
             (result(value, true), bytes)
         }
@@ -2589,26 +2718,21 @@ fn bounded_error(error: &Error, max: usize) -> String {
     truncate(&error.to_string(), max)
 }
 fn exhausted(state: &RunState, model: bool, tools: u32) -> Option<StopReason> {
-    if state
-        .usage
-        .active_ms
-        .saturating_add(state.limits.cleanup_timeout_ms)
-        >= state.limits.active_budget_ms
+    if u128::from(state.usage.active_ms) + u128::from(state.limits.cleanup_timeout_ms)
+        >= u128::from(state.limits.active_budget_ms)
     {
         return Some(StopReason::ActiveBudget);
     }
-    if state
-        .usage
-        .input_tokens
-        .saturating_add(state.usage.output_tokens)
-        >= state.limits.max_tokens
+    if u128::from(state.usage.input_tokens) + u128::from(state.usage.output_tokens)
+        >= u128::from(state.limits.max_tokens)
     {
         return Some(StopReason::Tokens);
     }
     if model && state.usage.model_calls >= state.limits.max_model_calls {
         return Some(StopReason::ModelCalls);
     }
-    if state.usage.tool_calls.saturating_add(tools) > state.limits.max_tool_calls {
+    if u64::from(state.usage.tool_calls) + u64::from(tools) > u64::from(state.limits.max_tool_calls)
+    {
         return Some(StopReason::ToolCalls);
     }
     None
@@ -2669,8 +2793,10 @@ async fn commit(
 ) -> Result<()> {
     let span = tracing::debug_span!("commit", revision = Empty);
     async {
-        let (phase, history_len) = (std::mem::discriminant(&state.phase), state.history.len());
-        let children = children_len(state);
+        let prev_revision = state.revision;
+        let history_len = state.history.len();
+        let prev_phase = phase_fingerprint(&state.phase);
+        let prev_state = commit_fingerprint(state);
         let steering = Boundary::of(state);
         checkpoint
             .commit(state)
@@ -2684,21 +2810,26 @@ async fn commit(
         // The one place the engine takes in what a commit changed, as `Checkpoint` lists it. Appended
         // steering needs nothing more: context is assembled after the dispatch commit. A reopened
         // settlement is handled by `settle`, which returns into the drive loop.
-        let allowed = match steering {
-            _ if state.history.len() < history_len || children_len(state) != children => false,
-            Boundary::Apply => {
-                std::mem::discriminant(&state.phase) == phase
-                    && state.history[history_len..]
-                        .iter()
-                        .all(|entry| matches!(entry, HistoryEntry::Steering { .. }))
-            }
-            Boundary::Reopen if matches!(state.phase, Phase::Ready) => {
-                state.history.len() == history_len
-            }
-            Boundary::Reopen | Boundary::None => {
-                std::mem::discriminant(&state.phase) == phase && state.history.len() == history_len
-            }
-        };
+        let revision_advanced = state.revision > prev_revision;
+        let unchanged = commit_fingerprint(state) == prev_state;
+        let same_phase = phase_fingerprint(&state.phase) == prev_phase;
+        let allowed = revision_advanced
+            && unchanged
+            && state.history.len() >= history_len
+            && match steering {
+                Boundary::Apply => {
+                    same_phase
+                        && state.history[history_len..]
+                            .iter()
+                            .all(|entry| matches!(entry, HistoryEntry::Steering { .. }))
+                }
+                Boundary::Reopen if matches!(state.phase, Phase::Ready) => {
+                    state.history.len() == history_len
+                }
+                Boundary::Reopen | Boundary::None => {
+                    same_phase && state.history.len() == history_len
+                }
+            };
         if !allowed {
             return Err(Error::storage(
                 "checkpoint changed the run beyond what its contract allows",
@@ -2716,11 +2847,185 @@ async fn commit(
     .instrument(span.clone())
     .await
 }
-/// How many children a run holds and how much history they hold together: no commit changes
-/// either, since a child's commits are applied to its root by the engine before the root commits.
-fn children_len(state: &RunState) -> (usize, usize) {
-    let history = (state.children.iter()).map(|child| child.state.history.len());
-    (state.children.len(), history.sum())
+
+/// A validated model response, carrying either a final answer or a non-empty tool batch.
+enum CheckedResponse<'a> {
+    Final(&'a Value),
+    Tools(&'a [ToolCall]),
+}
+
+/// Zero-allocation structural hash of `value` for detecting unauthorized mutations across a
+/// `Checkpoint::commit` call.
+fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Value::Number(n) => {
+            2u8.hash(hasher);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.hash(hasher);
+                hash_value(v, hasher);
+            }
+        }
+    }
+}
+
+fn hash_phase(phase: &Phase, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    match phase {
+        Phase::Ready => 0u8.hash(hasher),
+        Phase::ModelInFlight => 1u8.hash(hasher),
+        Phase::Tools => 2u8.hash(hasher),
+        Phase::Settled(settlement) => {
+            3u8.hash(hasher);
+            match settlement {
+                Settlement::Completed(value) => {
+                    0u8.hash(hasher);
+                    hash_value(value, hasher);
+                }
+                Settlement::Stopped(reason) => {
+                    1u8.hash(hasher);
+                    std::mem::discriminant(reason).hash(hasher);
+                }
+                Settlement::Failed(message) => {
+                    2u8.hash(hasher);
+                    message.hash(hasher);
+                }
+                Settlement::Cancelled => 3u8.hash(hasher),
+            }
+        }
+    }
+}
+
+fn phase_fingerprint(phase: &Phase) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_phase(phase, &mut hasher);
+    hasher.finish()
+}
+
+fn hash_usage(usage: &Usage, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    usage.model_calls.hash(hasher);
+    usage.tool_calls.hash(hasher);
+    usage.input_tokens.hash(hasher);
+    usage.output_tokens.hash(hasher);
+    usage.active_ms.hash(hasher);
+}
+
+fn hash_response(response: &ModelResponse, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    response.output.is_some().hash(hasher);
+    if let Some(output) = &response.output {
+        hash_value(output, hasher);
+    }
+    response.tools.len().hash(hasher);
+    for call in &response.tools {
+        call.id.hash(hasher);
+        call.name.hash(hasher);
+        hash_value(&call.arguments, hasher);
+    }
+    response.usage.input.hash(hasher);
+    response.usage.output.hash(hasher);
+}
+
+fn hash_operations(ops: &[Operation], hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    ops.len().hash(hasher);
+    for op in ops {
+        op.call.id.hash(hasher);
+        op.call.name.hash(hasher);
+        hash_value(&op.call.arguments, hasher);
+        op.idempotency_key.hash(hasher);
+        match &op.status {
+            OperationStatus::Pending => 0u8.hash(hasher),
+            OperationStatus::Approval => 1u8.hash(hasher),
+            OperationStatus::Dispatched => 2u8.hash(hasher),
+            OperationStatus::Waiting(WaitRequest::Input { prompt }) => {
+                3u8.hash(hasher);
+                prompt.hash(hasher);
+            }
+            OperationStatus::Waiting(WaitRequest::Until { unix_ms }) => {
+                4u8.hash(hasher);
+                unix_ms.hash(hasher);
+            }
+            OperationStatus::Complete(result) => {
+                5u8.hash(hasher);
+                result.call_id.hash(hasher);
+                result.is_error.hash(hasher);
+                hash_value(&result.value, hasher);
+            }
+            OperationStatus::Unknown { reason } => {
+                6u8.hash(hasher);
+                reason.hash(hasher);
+            }
+            OperationStatus::Child { run_id } => {
+                7u8.hash(hasher);
+                run_id.hash(hasher);
+            }
+        }
+    }
+}
+
+/// Fingerprint of everything in `state` that `Checkpoint::commit` must leave unchanged
+/// (independent of retained history length so commit verification stays O(current batch)).
+fn commit_fingerprint(state: &RunState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.version.hash(&mut hasher);
+    state.id.hash(&mut hasher);
+    state.conversation_id.hash(&mut hasher);
+    state.agent_id.hash(&mut hasher);
+    state.expires_at_ms.hash(&mut hasher);
+    state.generation.hash(&mut hasher);
+    state.cancel_requested.hash(&mut hasher);
+    hash_usage(&state.usage, &mut hasher);
+    hash_usage(&state.child_usage, &mut hasher);
+    state.prior_context.len().hash(&mut hasher);
+    state.pending_response.is_some().hash(&mut hasher);
+    if let Some(response) = &state.pending_response {
+        hash_response(response, &mut hasher);
+    }
+    hash_operations(&state.operations, &mut hasher);
+    state.children.len().hash(&mut hasher);
+    for child in &state.children {
+        child.call_id.hash(&mut hasher);
+        child.state.id.hash(&mut hasher);
+        child.state.revision.hash(&mut hasher);
+        child.state.history.len().hash(&mut hasher);
+        hash_phase(&child.state.phase, &mut hasher);
+        hash_usage(&child.state.usage, &mut hasher);
+    }
+    hasher.finish()
 }
 #[tracing::instrument(level = "debug", skip_all)]
 async fn settle(
@@ -2903,5 +3208,83 @@ mod telemetry_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn no_window_turn_skips_prompt_estimation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for n in [100, 1_000] {
+            let model = crate::ScriptedModel::new(vec![ModelResponse::final_output(json!("ok"))]);
+            let agent = Agent::builder("test", Arc::new(model)).build().unwrap();
+            let prior = vec![HistoryEntry::Input(json!("earlier")); n];
+            let mut run = agent.new_run("c", json!("hello"), &prior, None).unwrap();
+            let count = crate::context::count_encodings(|| {
+                runtime
+                    .block_on(agent.drive(&mut run, &MemoryCheckpoint, RunControl::default()))
+                    .unwrap();
+            });
+            assert!(run.is_terminal());
+            // Context selection encodes each prior entry once; prompt estimation would add a
+            // second pass (~2*n encodings).
+            assert!(
+                count <= n + 8,
+                "prior entries {n}: expected no prompt-estimation pass, got {count} encodings"
+            );
+        }
+    }
+
+    #[test]
+    fn trim_summary_history_matches_iterative_oracle_and_encodes_linearly() {
+        fn oracle(history: &mut Vec<HistoryEntry>, max_bytes: usize) -> usize {
+            let first = usize::from(matches!(
+                history.first(),
+                Some(HistoryEntry::Compaction { .. })
+            ));
+            while history.len() > first + 1 && encoded_len(history) > max_bytes {
+                history.remove(first);
+            }
+            first
+        }
+        let sizes = [1, 13, 4, 29, 0, 17, 7];
+        for has_compaction in [false, true] {
+            for count in 0..=7 {
+                let mut base = Vec::new();
+                if has_compaction {
+                    base.push(HistoryEntry::Compaction {
+                        summary: "earlier summary".into(),
+                        kept: 2,
+                    });
+                }
+                for i in 0..count {
+                    base.push(HistoryEntry::Input(json!(
+                        "a".repeat(sizes[i % sizes.len()])
+                    )));
+                }
+                let total = encoded_len(&base);
+                for max in 0..=total + 4 {
+                    let mut actual = base.clone();
+                    let mut expected = base.clone();
+                    let actual_first = trim_summary_history(&mut actual, max);
+                    let expected_first = oracle(&mut expected, max);
+                    assert_eq!(actual_first, expected_first);
+                    assert_eq!(
+                        actual, expected,
+                        "compaction={has_compaction} count={count} max={max}"
+                    );
+                }
+            }
+        }
+        // Linear encoding count: 100 entries dropped down to the last fits in <= 101 encodings.
+        let mut large: Vec<_> = (0..100)
+            .map(|i| HistoryEntry::Input(json!(format!("entry-{i:04}"))))
+            .collect();
+        let calls = crate::context::count_encodings(|| {
+            trim_summary_history(&mut large, 30);
+        });
+        assert_eq!(large.len(), 1);
+        assert!(calls <= 101, "expected linear encodings, got {calls}");
     }
 }

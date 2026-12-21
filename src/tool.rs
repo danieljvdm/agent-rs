@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 /// What a tool knows about the call it executes, passed to [`Tool::execute`] and
 /// [`Tool::cleanup`].
 #[derive(Clone)]
+#[must_use]
 #[non_exhaustive]
 pub struct ToolContext {
     /// The run making the call.
@@ -182,9 +183,13 @@ where
     Fut: Future<Output = Result<ToolOutput<O>>> + Send + 'static,
 {
     spec.input_schema = serde_json::to_value(schema_for!(A)).expect("schema serialization");
+    let output_schema = schemars::generate::SchemaSettings::default()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<O>();
     Arc::new(TypedTool::<A, O, F> {
         spec,
-        output_schema: serde_json::to_value(schema_for!(O)).expect("schema serialization"),
+        output_schema: serde_json::to_value(output_schema).expect("schema serialization"),
         handler,
         marker: PhantomData,
     })

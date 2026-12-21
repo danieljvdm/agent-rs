@@ -46,7 +46,7 @@ allocation-metrics = []
 async-trait = "0.1.92"
 futures = "0.3.32"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 schemars = "1.0"
 # The library spawns tasks and uses timers, channels and select!; it never needs a
 # multi-threaded runtime, so dependents choose their own.

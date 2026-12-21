@@ -152,15 +152,22 @@ fn subtract(total: &mut Usage, usage: &Usage) {
     total.active_ms = total.active_ms.saturating_sub(usage.active_ms);
 }
 
-/// The first parent limit a child's allocation does not fit in what remains, if any.
-pub(crate) fn exceeds(parent: &RunState, limits: &Limits) -> Option<StopReason> {
+/// The first parent limit a delegation's own call, its child's allocation, and `reserved_tools`
+/// unavoidable sibling dispatches in the current batch do not fit in what remains, if any.
+pub(crate) fn exceeds(
+    parent: &RunState,
+    limits: &Limits,
+    reserved_tools: u32,
+) -> Option<StopReason> {
     let (budget, used) = (&parent.limits, &parent.usage);
-    let tokens = used.input_tokens.saturating_add(used.output_tokens);
+    let used_tokens = u128::from(used.input_tokens) + u128::from(used.output_tokens);
+    let needed_tools = 1_u64 + u64::from(limits.max_tool_calls) + u64::from(reserved_tools);
+    let remaining_tools = u64::from(budget.max_tool_calls.saturating_sub(used.tool_calls));
     if limits.max_model_calls > budget.max_model_calls.saturating_sub(used.model_calls) {
         Some(StopReason::ModelCalls)
-    } else if limits.max_tool_calls > budget.max_tool_calls.saturating_sub(used.tool_calls) {
+    } else if needed_tools > remaining_tools {
         Some(StopReason::ToolCalls)
-    } else if limits.max_tokens > budget.max_tokens.saturating_sub(tokens) {
+    } else if u128::from(limits.max_tokens) + used_tokens > u128::from(budget.max_tokens) {
         Some(StopReason::Tokens)
     } else if limits.active_budget_ms > budget.active_budget_ms.saturating_sub(used.active_ms) {
         Some(StopReason::ActiveBudget)
@@ -226,11 +233,15 @@ pub(crate) fn settle(parent: &mut RunState, index: usize, map: ResultMapper) -> 
     let (value, is_error, output_bytes) = match child.result::<Value>() {
         Ok(result) => {
             let (value, is_error) = map(result);
-            let bytes = encoded_len(&value);
-            if bytes <= max_bytes {
-                (value, is_error, bytes)
+            if let Err(message) = crate::types::check_json_depth(&value) {
+                error_result(message)
             } else {
-                error_result("child result exceeds the tool output limit")
+                let bytes = encoded_len(&value);
+                if bytes <= max_bytes {
+                    (value, is_error, bytes)
+                } else {
+                    error_result("child result exceeds the tool output limit")
+                }
             }
         }
         Err(error) => error_result(&error.to_string()),

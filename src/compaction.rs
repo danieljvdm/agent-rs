@@ -7,7 +7,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fmt::Write;
 
 /// Bytes of a model's own prose per token, for the size of a summary.
 const PROSE_BYTES_PER_TOKEN: u64 = 4;
@@ -41,6 +40,7 @@ const FALLBACK_MESSAGE_BYTES: usize = 400;
 /// It is part of the agent's [`binding`](crate::Agent::binding), so a stored run resumes only
 /// under the window it was accepted with.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[must_use]
 #[non_exhaustive]
 pub struct ContextWindow {
     /// Tokens one request to the model may hold, prompt and answer together. At least 1,024.
@@ -420,91 +420,114 @@ pub(crate) fn usable_summary(output: Option<&Value>, max_bytes: usize) -> Option
 
 /// The summary the engine records when the model's cannot be used: the earlier summary, then
 /// the covered messages newest first while they fit, each clipped, listed oldest first. Tool
-/// results are left out; the calls that fetched them are named.
+/// results are left out; the calls that fetched them are named. The result always fits within
+/// `max_bytes` UTF-8 bytes.
 pub(crate) fn fallback_summary(
     prior: &[HistoryEntry],
     history: &[HistoryEntry],
     floor: usize,
     max_bytes: usize,
 ) -> String {
+    const PREAMBLE: &str = "(The model's summary of the earlier conversation could not be used. This record was assembled from that conversation instead.)";
+    const EARLIER_HEADER: &str = "\n\nEarlier summary:\n";
+    const MESSAGES_HEADER: &str = "\n\nEarlier messages, oldest first:\n";
+
     let all = || prior.iter().chain(history);
     let compacted = compacted(prior, history);
-    let mut summary = String::from(
-        "(The model's summary of the earlier conversation could not be used. This record was assembled from that conversation instead.)\n",
-    );
+    let mut summary = clip(PREAMBLE, max_bytes).into_owned();
     if let Some(HistoryEntry::Compaction {
         summary: earlier, ..
     }) = compacted.and_then(|compacted| all().nth(compacted.at))
     {
-        let _ = write!(
-            summary,
-            "\nEarlier summary:\n{}\n",
-            clip(earlier, max_bytes / 2)
-        );
+        let room = max_bytes.saturating_sub(summary.len());
+        if let Some(body_room) = room.checked_sub(EARLIER_HEADER.len()) {
+            let clipped = clip(earlier.trim_end(), body_room.min(max_bytes / 2));
+            if !clipped.is_empty() {
+                summary.push_str(EARLIER_HEADER);
+                summary.push_str(&clipped);
+            }
+        }
     }
     let covered = compacted.map_or(0, |compacted| compacted.floor);
     let mut lines = Vec::new();
-    let mut room = max_bytes.saturating_sub(summary.len());
-    let covered: Vec<_> = all().take(floor).skip(covered).collect();
-    for entry in covered.into_iter().rev() {
-        let line = match entry {
-            HistoryEntry::Input(Value::String(text)) => {
-                format!("- User: {}", clip(text, FALLBACK_MESSAGE_BYTES))
-            }
-            HistoryEntry::Input(value) => format!(
-                "- User: {}",
-                clip(&value.to_string(), FALLBACK_MESSAGE_BYTES)
-            ),
-            HistoryEntry::Steering { instruction, .. } => {
-                format!("- User: {}", clip(instruction, FALLBACK_MESSAGE_BYTES))
-            }
-            HistoryEntry::Exchange { response, .. } => match &response.output {
-                Some(Value::String(text)) => {
-                    format!("- Assistant: {}", clip(text, FALLBACK_MESSAGE_BYTES))
+    if let Some(mut room) = max_bytes
+        .saturating_sub(summary.len())
+        .checked_sub(MESSAGES_HEADER.len())
+    {
+        let covered: Vec<_> = all().take(floor).skip(covered).collect();
+        for entry in covered.into_iter().rev() {
+            let line = match entry {
+                HistoryEntry::Input(Value::String(text)) => {
+                    format!("- User: {}", clip(text, FALLBACK_MESSAGE_BYTES))
                 }
-                Some(value) => format!(
-                    "- Assistant: {}",
+                HistoryEntry::Input(value) => format!(
+                    "- User: {}",
                     clip(&value.to_string(), FALLBACK_MESSAGE_BYTES)
                 ),
-                None => {
-                    let names: Vec<_> = response
-                        .tools
-                        .iter()
-                        .map(|call| call.name.as_str())
-                        .collect();
-                    format!(
-                        "- Assistant called: {}",
-                        clip(&names.join(", "), FALLBACK_MESSAGE_BYTES)
-                    )
+                HistoryEntry::Steering { instruction, .. } => {
+                    format!("- User: {}", clip(instruction, FALLBACK_MESSAGE_BYTES))
                 }
-            },
-            HistoryEntry::Compaction { .. } => continue,
-        };
-        if line.len() + 1 > room {
-            break;
+                HistoryEntry::Exchange { response, .. } => match &response.output {
+                    Some(Value::String(text)) => {
+                        format!("- Assistant: {}", clip(text, FALLBACK_MESSAGE_BYTES))
+                    }
+                    Some(value) => format!(
+                        "- Assistant: {}",
+                        clip(&value.to_string(), FALLBACK_MESSAGE_BYTES)
+                    ),
+                    None => {
+                        let names: Vec<_> = response
+                            .tools
+                            .iter()
+                            .map(|call| call.name.as_str())
+                            .collect();
+                        format!(
+                            "- Assistant called: {}",
+                            clip(&names.join(", "), FALLBACK_MESSAGE_BYTES)
+                        )
+                    }
+                },
+                HistoryEntry::Compaction { .. } => continue,
+            };
+            let needed = line.len().saturating_add(usize::from(!lines.is_empty()));
+            if needed > room {
+                break;
+            }
+            room -= needed;
+            lines.push(line);
         }
-        room -= line.len() + 1;
-        lines.push(line);
-    }
-    if !lines.is_empty() {
-        summary.push_str("\nEarlier messages, oldest first:\n");
-        for line in lines.iter().rev() {
-            summary.push_str(line);
-            summary.push('\n');
+        if !lines.is_empty() {
+            summary.push_str(MESSAGES_HEADER);
+            for (index, line) in lines.iter().rev().enumerate() {
+                if index > 0 {
+                    summary.push('\n');
+                }
+                summary.push_str(line);
+            }
         }
     }
     summary.truncate(summary.trim_end().len());
+    debug_assert!(summary.len() <= max_bytes);
     summary
 }
 
-/// `text` cut to at most `max` bytes at a character boundary, marked when cut.
+/// `text` cut to at most `max` UTF-8 bytes at a character boundary, marked with `…` when cut
+/// and space allows.
 fn clip(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     if text.len() <= max {
         return text.into();
     }
-    let mut end = max;
+    const ELLIPSIS: char = '…';
+    if max < ELLIPSIS.len_utf8() {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].into();
+    }
+    let mut end = max - ELLIPSIS.len_utf8();
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &text[..end]).into()
+    format!("{}{ELLIPSIS}", &text[..end]).into()
 }
