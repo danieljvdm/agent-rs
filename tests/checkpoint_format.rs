@@ -428,3 +428,206 @@ fn legacy_uuid_json_round_trips_transparently_with_newtype_ids() {
         }
     );
 }
+
+#[tokio::test]
+async fn legacy_pre_upgrade_deep_history_and_pending_operations_remain_usable() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("legacy-deep.sqlite");
+    let nest = |depth: usize| {
+        let mut value = json!(0);
+        for _ in 0..depth {
+            value = json!([value]);
+        }
+        value
+    };
+    let deep65 = nest(65);
+    let tool = typed_tool::<serde_json::Value, serde_json::Value, _, _>(
+        ToolSpec::new("ask", "1").with_retry(RetryPolicy::ReadOnly),
+        |_, _| async {
+            Ok(ToolOutput::Wait(WaitRequest::Input {
+                prompt: "continue?".into(),
+            }))
+        },
+    );
+    let agent = Agent::builder(
+        "legacy-agent",
+        Arc::new(ScriptedModel::new(vec![
+            ModelResponse::final_output(json!("followed-up")),
+            ModelResponse::final_output(json!("resumed")),
+        ])),
+    )
+    .tool(tool.clone())
+    .build()
+    .unwrap();
+
+    // Seed a valid v2 database, then write two pre-upgrade 0.2.4-shaped runs containing
+    // 65-level nested JSON (above the new 64-level cap for new data, well within serde_json's
+    // 128-level decoder limit): one settled conversation history and one unsettled waiting run.
+    let db = SqliteStore::open(&path).await.unwrap();
+    let seed_id = db
+        .accept(&agent, "seed", "k", json!("seed"), None)
+        .await
+        .unwrap();
+    let mut seed_state = db.claim(seed_id).await.unwrap();
+    seed_state.phase = Phase::Settled(Settlement::Cancelled);
+    let outcome = db.commit(&seed_state).await.unwrap();
+    seed_state.apply_commit(outcome).unwrap();
+    db.close().await.unwrap();
+
+    let settled_id = RunId::new_v4();
+    let pending_id = RunId::new_v4();
+    {
+        let conn = Connection::open(&path).unwrap();
+        let binding = serde_json::to_string(agent.binding()).unwrap();
+        let limits = serde_json::to_string(agent.limits()).unwrap();
+
+        // 1. Pre-upgrade settled run whose accepted input has 65 nested arrays.
+        let deep_input_json = serde_json::to_string(&deep65).unwrap();
+        let deep_entry_json = serde_json::to_string(&HistoryEntry::Input(deep65.clone())).unwrap();
+        let settled_progress = serde_json::to_string(&json!({
+            "cancel_requested": false,
+            "phase": {"Settled": {"Completed": "old-done"}},
+            "usage": {"model_calls": 1, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
+            "pending_response": null,
+            "operations": [],
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
+             VALUES(?1,'legacy-deep','old-key',1,'legacy-agent',?2,?3,?4,NULL,'[]')",
+            rusqlite::params![settled_id.to_string(), binding, deep_input_json, limits],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
+             VALUES(?1,'legacy-deep',1,1,1,?2,1,NULL,0)",
+            rusqlite::params![settled_id.to_string(), settled_progress],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,'legacy-deep',0,?2)",
+            rusqlite::params![settled_id.to_string(), deep_entry_json],
+        )
+        .unwrap();
+
+        // 2. Pre-upgrade unsettled run waiting on an operation whose arguments have 65 nested arrays.
+        let call = ToolCall {
+            id: "wait-op".into(),
+            name: "ask".into(),
+            arguments: deep65.clone(),
+        };
+        let op = Operation::new(
+            call.clone(),
+            tool.spec().clone(),
+            format!("{pending_id}/wait-op"),
+            OperationStatus::Waiting(WaitRequest::Input {
+                prompt: "continue?".into(),
+            }),
+        );
+        let pending_response = ModelResponse::tools(vec![call]);
+        let pending_progress = serde_json::to_string(&json!({
+            "cancel_requested": false,
+            "phase": "Tools",
+            "usage": {"model_calls": 1, "tool_calls": 1, "input_tokens": 0, "output_tokens": 0, "active_ms": 1},
+            "pending_response": pending_response,
+            "operations": [&op],
+        }))
+        .unwrap();
+        let op_json = serde_json::to_string(&op).unwrap();
+        let entry_json = serde_json::to_string(&HistoryEntry::Input(json!("start"))).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,conversation,idempotency_key,version,agent_id,binding,input,limits,expires_at,prior_context)
+             VALUES(?1,'legacy-pending','pending-key',1,'legacy-agent',?2,'\"start\"',?3,NULL,'[]')",
+            rusqlite::params![pending_id.to_string(), binding, limits],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checkpoints(run_id,conversation,generation,revision,history_len,progress,settled,wake_at,recover)
+             VALUES(?1,'legacy-pending',1,1,1,?2,0,NULL,0)",
+            rusqlite::params![pending_id.to_string(), pending_progress],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO history(run_id,conversation,ordinal,entry) VALUES(?1,'legacy-pending',0,?2)",
+            rusqlite::params![pending_id.to_string(), entry_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operations(run_id,call_id,operation) VALUES(?1,'wait-op',?2)",
+            rusqlite::params![pending_id.to_string(), op_json],
+        )
+        .unwrap();
+    }
+
+    let db = SqliteStore::open(&path).await.unwrap();
+    // Case A: Pre-upgrade 65-deep conversation history remains readable and preserved in
+    // `prior_context` when accepting new normal runs, while new 65-deep input is still refused.
+    assert_eq!(db.status(settled_id).await.unwrap().input, deep65);
+    assert!(matches!(
+        db.accept(
+            &agent,
+            "legacy-deep",
+            "reject-new-deep",
+            deep65.clone(),
+            None
+        )
+        .await,
+        Err(Error::Input(_))
+    ));
+    let next_id = db
+        .accept(&agent, "legacy-deep", "follow-up", json!("follow-up"), None)
+        .await
+        .unwrap();
+    let mut next = db.claim(next_id).await.unwrap();
+    assert_eq!(
+        next.prior_context,
+        vec![HistoryEntry::Input(deep65.clone())]
+    );
+    agent
+        .drive(&mut next, &db, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        next.phase,
+        Phase::Settled(Settlement::Completed(json!("followed-up")))
+    );
+
+    // Case B: Unsettled pre-upgrade run with a 65-deep pending operation refuses a new 65-deep
+    // reply, accepts a bounded reply, and completes cleanly.
+    assert!(matches!(
+        db.resolve(pending_id, "wait-op", Resolution::Input(deep65.clone()))
+            .await,
+        Err(Error::Input(_))
+    ));
+    db.resolve(pending_id, "wait-op", Resolution::Input(json!("ok")))
+        .await
+        .unwrap();
+    let mut pending = db.claim(pending_id).await.unwrap();
+    agent
+        .drive(&mut pending, &db, RunControl::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.phase,
+        Phase::Settled(Settlement::Completed(json!("resumed")))
+    );
+    db.close().await.unwrap();
+
+    // Everything written above deserializes cleanly on reopen.
+    let reopened = SqliteStore::open(&path).await.unwrap();
+    assert_eq!(
+        reopened.status(next_id).await.unwrap().prior_context,
+        vec![HistoryEntry::Input(deep65.clone())]
+    );
+    assert_eq!(
+        reopened.status(pending_id).await.unwrap().phase,
+        Phase::Settled(Settlement::Completed(json!("resumed")))
+    );
+    assert_eq!(
+        reopened.operations(pending_id).await.unwrap()[0]
+            .call
+            .arguments,
+        deep65
+    );
+    reopened.close().await.unwrap();
+}

@@ -68,9 +68,9 @@ state.apply_commit(outcome)?;
 
 Steering-capable checkpoints return `CommitOutcome::steered(revision, entries)` on dispatch commits that applied queued instructions, or `CommitOutcome::reopened(revision)` on completed settlements reopened by queued steering. `Agent::drive` validates and applies the returned `CommitOutcome` automatically.
 
-## 3. Provider-observed `GoogleCalendar::reminders()`
+## 3. Provider-observed `GoogleCalendar::reminders()` and `agentRsTitle`
 
-`GoogleCalendar::reminders` now returns `Result<Vec<ObservedReminder>>` instead of `Result<Vec<ReminderReceipt>>`. `ReminderReceipt` is reserved exclusively for approval-verified results from `create_reminder` and `GoogleCalendar::reconcile`, whereas `ObservedReminder` represents provider-observed events verified only against provider-stored private metadata.
+`GoogleCalendar::reminders` now returns `Result<Vec<ObservedReminder>>` instead of `Result<Vec<ReminderReceipt>>`. `ReminderReceipt` is reserved exclusively for approval-verified results from `create_reminder` and `GoogleCalendar::reconcile`, whereas `ObservedReminder` represents provider-observed events verified only against provider-stored private metadata (`agentRsScope`, `agentRsContract`, `agentRsKey`, `agentRsAt`, and `agentRsTitle` when present).
 
 ### Before (`0.2.x`)
 
@@ -86,7 +86,12 @@ let observed: Vec<ObservedReminder> = calendar.reminders(&cancel).await?;
 
 `ObservedReminder` carries the same `reminder_id`, `title`, `at`, and `idempotency_key` fields.
 
+**Fail-closed listing & rollback implications:**
+- `reminders()` is intentionally fail-closed: if any event's `summary` was edited after creation so it no longer matches its recorded `agentRsTitle` marker (or violates one-time reminder shape), `reminders()` fails with `Error::Tool` rather than returning a partial or silently edited list. Use `reconcile()` when reconciling against an independently recorded approved `Operation`.
+- Legacy `0.2.4` reminders without `agentRsTitle` remain readable by `reminders()` and reconcilable by `reconcile()` (which still rejects edited summaries by comparing against the approved `Operation`).
+- **Rollback warning:** Rolling back from `0.2.5+` / `0.3.0` to `0.2.4` after creating reminders with `agentRsTitle` will cause `0.2.4` to reject those newer reminders in `reconcile`, `reminders`, and duplicate-write checks because `0.2.4` expects the older 4-key `extendedProperties.private` map.
+
 ## 4. Behavioral and binding bounds (when upgrading from `0.2.4`)
 
-- **64-level JSON nesting depth bound:** Inputs, model outputs, tool arguments/results, resolutions, bindings, and committed progress are bounded to at most 64 levels of JSON container nesting so persisted envelopes always deserialize within `serde_json`'s 128-level recursion limit. Preexisting settled `0.2.x` runs remain readable (`status`/`history`/`operations`) as long as their persisted JSON fits `serde_json`'s decoder limit. If an unsettled pre-upgrade run carries values deeper than 64 levels in its current operations or pending response, finish it before upgrading or cancel/reconcile it with bounded (≤ 64-level) values so later commits succeed. See `docs/durability.md`.
+- **64-level JSON nesting depth bound on new data:** New run inputs, model outputs, tool arguments/results, resolutions, and agent bindings are bounded to at most 64 levels of JSON container nesting so newly persisted payloads stay well within `serde_json`'s 128-level recursion limit. Preexisting readable `0.2.x` conversation histories and unsettled pending operations up to 112 value levels remain readable, preserved in `prior_context`, and resumable without discarding data or editing the database; only envelopes exceeding that deserializable bound are refused. See `docs/durability.md`.
 - **`codemode` output-schema binding change:** `typed_tool` now generates output schemas with `schemars`'s serialization contract (`for_serialize()`), so `Option<T>` fields without `#[serde(skip_serializing_if = "Option::is_none")]` emit as required nullable properties (`T | null`) rather than optional (`?: T | null`), updating bound code-mode tool descriptions for those types. Finish in-flight durable runs bound to affected code-mode tools before upgrading, or adopt the updated binding. See `docs/codemode.md`.

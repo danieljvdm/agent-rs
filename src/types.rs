@@ -9,82 +9,134 @@ use std::{
 use uuid::Uuid;
 /// The [`RunState::version`] this build writes and accepts.
 pub(crate) const STATE_VERSION: u32 = 1;
-/// Maximum JSON container nesting depth accepted in inputs, outputs, tool results, and bindings.
-/// Keeps persisted envelopes (history entries, operations, progress, children) well within
-/// `serde_json`'s 128-level recursion limit so everything accepted can always be read back.
+/// Maximum JSON container nesting depth accepted in new inputs, outputs, tool results,
+/// resolutions, and bindings. Keeps newly created payloads well within `serde_json`'s 128-level
+/// recursion limit.
 pub(crate) const MAX_JSON_DEPTH: usize = 64;
+/// Maximum JSON container nesting depth permitted when re-encoding pre-existing persisted values
+/// (`prior_context`, existing operations/responses/progress on resume). Leaves headroom for the
+/// deepest persisted envelope (`RunState` + `children` + `prior_context` + `HistoryEntry` = 10
+/// wrapper levels; `112 + 10 = 122 < 128`) so pre-upgrade readable histories and in-flight runs
+/// remain usable without allowing un-deserializable rows to be written.
+pub(crate) const MAX_COMPAT_JSON_DEPTH: usize = 112;
 
-/// Rejects JSON values nested deeper than [`MAX_JSON_DEPTH`] without allocating.
-/// Recursion is strictly bounded to [`MAX_JSON_DEPTH`] frames.
-pub(crate) fn check_json_depth(value: &Value) -> std::result::Result<(), &'static str> {
-    fn check(value: &Value, depth: usize) -> std::result::Result<(), &'static str> {
+/// Rejects JSON values nested deeper than `limit` without allocating.
+/// Recursion is strictly bounded to `limit` frames.
+pub(crate) fn check_json_depth_limit(
+    value: &Value,
+    limit: usize,
+) -> std::result::Result<(), &'static str> {
+    fn check(value: &Value, depth: usize, limit: usize) -> std::result::Result<(), &'static str> {
         match value {
             Value::Array(items) => {
                 let next = depth + 1;
-                if next > MAX_JSON_DEPTH {
+                if next > limit {
                     return Err("JSON value exceeds maximum nesting depth");
                 }
                 for item in items {
-                    check(item, next)?;
+                    check(item, next, limit)?;
                 }
                 Ok(())
             }
             Value::Object(map) => {
                 let next = depth + 1;
-                if next > MAX_JSON_DEPTH {
+                if next > limit {
                     return Err("JSON value exceeds maximum nesting depth");
                 }
                 for item in map.values() {
-                    check(item, next)?;
+                    check(item, next, limit)?;
                 }
                 Ok(())
             }
             _ => Ok(()),
         }
     }
-    check(value, 0)
+    check(value, 0, limit)
 }
 
-pub(crate) fn check_entry_depth(entry: &HistoryEntry) -> std::result::Result<(), &'static str> {
+/// Rejects new JSON values nested deeper than [`MAX_JSON_DEPTH`] without allocating.
+pub(crate) fn check_json_depth(value: &Value) -> std::result::Result<(), &'static str> {
+    check_json_depth_limit(value, MAX_JSON_DEPTH)
+}
+
+pub(crate) fn check_entry_depth_limit(
+    entry: &HistoryEntry,
+    limit: usize,
+) -> std::result::Result<(), &'static str> {
     match entry {
-        HistoryEntry::Input(value) => check_json_depth(value),
+        HistoryEntry::Input(value) => check_json_depth_limit(value, limit),
         HistoryEntry::Steering { .. } | HistoryEntry::Compaction { .. } => Ok(()),
         HistoryEntry::Exchange { response, results } => {
-            check_response_depth(response)?;
+            check_response_depth_limit(response, limit)?;
             for result in results {
-                check_json_depth(&result.value)?;
+                check_json_depth_limit(&result.value, limit)?;
             }
             Ok(())
         }
     }
 }
 
+pub(crate) fn check_response_depth_limit(
+    response: &ModelResponse,
+    limit: usize,
+) -> std::result::Result<(), &'static str> {
+    if let Some(output) = &response.output {
+        check_json_depth_limit(output, limit)?;
+    }
+    for call in &response.tools {
+        check_json_depth_limit(&call.arguments, limit)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn check_response_depth(
     response: &ModelResponse,
 ) -> std::result::Result<(), &'static str> {
-    if let Some(output) = &response.output {
-        check_json_depth(output)?;
-    }
-    for call in &response.tools {
-        check_json_depth(&call.arguments)?;
-    }
-    Ok(())
+    check_response_depth_limit(response, MAX_JSON_DEPTH)
 }
 
-pub(crate) fn check_operation_depth(op: &Operation) -> std::result::Result<(), &'static str> {
-    check_json_depth(&op.call.arguments)?;
-    check_json_depth(&op.spec.input_schema)?;
+pub(crate) fn check_operation_depth_limit(
+    op: &Operation,
+    limit: usize,
+) -> std::result::Result<(), &'static str> {
+    check_json_depth_limit(&op.call.arguments, limit)?;
+    check_json_depth_limit(&op.spec.input_schema, limit)?;
     if let OperationStatus::Complete(result) = &op.status {
-        check_json_depth(&result.value)?;
+        check_json_depth_limit(&result.value, limit)?;
     }
     Ok(())
 }
 
-pub(crate) fn check_phase_depth(phase: &Phase) -> std::result::Result<(), &'static str> {
+pub(crate) fn check_phase_depth_limit(
+    phase: &Phase,
+    limit: usize,
+) -> std::result::Result<(), &'static str> {
     if let Phase::Settled(Settlement::Completed(value)) = phase {
-        check_json_depth(value)?;
+        check_json_depth_limit(value, limit)?;
     }
     Ok(())
+}
+
+pub(crate) fn check_persisted_entry_depth(
+    entry: &HistoryEntry,
+) -> std::result::Result<(), &'static str> {
+    check_entry_depth_limit(entry, MAX_COMPAT_JSON_DEPTH)
+}
+
+pub(crate) fn check_persisted_response_depth(
+    response: &ModelResponse,
+) -> std::result::Result<(), &'static str> {
+    check_response_depth_limit(response, MAX_COMPAT_JSON_DEPTH)
+}
+
+pub(crate) fn check_persisted_operation_depth(
+    op: &Operation,
+) -> std::result::Result<(), &'static str> {
+    check_operation_depth_limit(op, MAX_COMPAT_JSON_DEPTH)
+}
+
+pub(crate) fn check_persisted_phase_depth(phase: &Phase) -> std::result::Result<(), &'static str> {
+    check_phase_depth_limit(phase, MAX_COMPAT_JSON_DEPTH)
 }
 /// Identifies a run: a random UUID assigned when the run is accepted.
 ///

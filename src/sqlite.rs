@@ -22,8 +22,8 @@ mod children;
 use crate::steering::Boundary;
 use crate::store;
 use crate::types::{
-    STATE_VERSION, check_entry_depth, check_operation_depth, check_phase_depth,
-    check_response_depth,
+    STATE_VERSION, check_persisted_entry_depth, check_persisted_operation_depth,
+    check_persisted_phase_depth, check_persisted_response_depth,
 };
 use crate::{
     Agent, Checkpoint, CheckpointPosition, DurableStore, Error, HistoryEntry, HostSlot,
@@ -318,15 +318,15 @@ impl Delta {
         wake_now: bool,
         steering: Boundary,
     ) -> Result<Self> {
-        check_phase_depth(phase).map_err(Error::input)?;
+        check_persisted_phase_depth(phase).map_err(Error::input)?;
         if let Some(response) = &state.pending_response {
-            check_response_depth(response).map_err(Error::input)?;
+            check_persisted_response_depth(response).map_err(Error::input)?;
         }
         for op in &state.operations {
-            check_operation_depth(op).map_err(Error::input)?;
+            check_persisted_operation_depth(op).map_err(Error::input)?;
         }
         for entry in &state.history[history_from..] {
-            check_entry_depth(entry).map_err(Error::input)?;
+            check_persisted_entry_depth(entry).map_err(Error::input)?;
         }
         let settled = matches!(phase, Phase::Settled(_));
         let wake_at = if wake_now
@@ -1770,32 +1770,72 @@ mod tests {
     /// permits are released, and the process lock is freed.
     #[tokio::test]
     async fn panicking_worker_job_fails_pending_and_subsequent_calls_and_releases_lock() {
-        use std::sync::Barrier;
         use std::time::Duration;
+
+        struct Gate {
+            state: Mutex<bool>,
+            wake: Condvar,
+        }
+        impl Gate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    state: Mutex::new(false),
+                    wake: Condvar::new(),
+                })
+            }
+            fn open(&self) {
+                if let Ok(mut opened) = self.state.lock() {
+                    *opened = true;
+                    self.wake.notify_all();
+                }
+            }
+            fn wait(&self, max: Duration) {
+                if let Ok(mut opened) = self.state.lock() {
+                    while !*opened {
+                        let Ok((guard, waited)) = self.wake.wait_timeout(opened, max) else {
+                            return;
+                        };
+                        opened = guard;
+                        if waited.timed_out() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        struct OpenOnDrop(Arc<Gate>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("panic-worker.sqlite");
         let db = Arc::new(SqliteStore::open(&path).await.unwrap());
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let gate_entered = entered.clone();
-        let gate_release = release.clone();
-        // Job 1 holds the worker so we can deterministically fill the queue behind a panic.
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let release_gate = Gate::new();
+        let _release_guard = OpenOnDrop(release_gate.clone());
+        let worker_release = release_gate.clone();
+        // Job 1 holds the worker so we can deterministically enqueue the panic job ahead of
+        // followers; `OpenOnDrop` ensures a test timeout/panic never strands the worker.
         let blocker = {
             let db = db.clone();
             tokio::spawn(async move {
                 db.call(move |_| {
-                    gate_entered.wait();
-                    gate_release.wait();
+                    let _ = entered_tx.send(());
+                    worker_release.wait(Duration::from_secs(5));
                     Ok(())
                 })
                 .await
             })
         };
-        tokio::task::spawn_blocking(move || entered.wait())
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
             .await
+            .unwrap()
             .unwrap();
-        // Job 2 will panic immediately after Job 1 finishes.
+        // Deterministically enqueue Job 2 (the panicking job) FIRST and verify it is in the
+        // queue before spawning any follower tasks.
         let panicker = {
             let db = db.clone();
             tokio::spawn(async move {
@@ -1803,29 +1843,39 @@ mod tests {
                     .await
             })
         };
-        // Fill the remaining 62 queue slots (64 capacity - 1 running - 1 panicker) plus 1 extra
-        // caller actively awaiting a semaphore permit.
-        let mut queued = Vec::new();
-        for _ in 0..63 {
-            let db = db.clone();
-            queued.push(tokio::spawn(async move { db.call(|_| Ok(())).await }));
-        }
-        // Wait until all 62 queued jobs are in the queue and at least 1 caller is waiting on
-        // the semaphore (permits == 0).
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if db.queue.slots.available_permits() == 0 {
+                if db.queue.state.lock().unwrap().jobs.len() == 1 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
-        .unwrap();
+        .expect("panic job did not enqueue ahead of followers");
+        // Now fill the remaining 62 queue slots (64 capacity - 1 running - 1 panicker) plus 1
+        // extra caller actively awaiting a semaphore permit.
+        let mut queued = Vec::new();
+        for _ in 0..63 {
+            let db = db.clone();
+            queued.push(tokio::spawn(async move { db.call(|_| Ok(())).await }));
+        }
+        // Wait until all 62 queued follower jobs are in the queue and at least 1 caller is
+        // blocked on the semaphore (0 available permits).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if db.queue.slots.available_permits() == 0
+                    && db.queue.state.lock().unwrap().jobs.len() == 63
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("followers did not saturate queue");
         // Release Job 1 so Job 2 panics on the worker thread.
-        tokio::task::spawn_blocking(move || release.wait())
-            .await
-            .unwrap();
+        release_gate.open();
         tokio::time::timeout(Duration::from_secs(5), async {
             blocker.await.unwrap().unwrap();
             assert!(matches!(panicker.await.unwrap(), Err(Error::Storage(_))));
