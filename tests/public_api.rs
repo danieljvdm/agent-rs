@@ -5,9 +5,10 @@
 
 // Defining and running agents.
 use agent_rs::{
-    Agent, AgentBuilder, AllowAll, Authorizer, Checkpoint, ContextPolicy, ContextRequest,
-    Conversation, MemoryCheckpoint, Model, ModelConfig, ModelEvent, ModelRequest, ModelStream,
-    RunControl, ScriptedModel, Tool, ToolContext, ToolOutput, typed_tool,
+    Agent, AgentBuilder, AllowAll, Authorizer, Checkpoint, CommitEffect, CommitOutcome,
+    ContextPolicy, ContextRequest, Conversation, MemoryCheckpoint, Model, ModelConfig, ModelEvent,
+    ModelRequest, ModelStream, RunControl, ScriptedModel, Tool, ToolContext, ToolOutput,
+    typed_tool,
 };
 // Attached subagents and the children they record.
 use agent_rs::{AttachedChild, ChildOutcome, ChildResult, ParentRun, Subagent};
@@ -40,7 +41,7 @@ use agent_rs::codemode::{
 };
 #[cfg(feature = "google-calendar")]
 use agent_rs::google_calendar::{
-    CalendarDay, CalendarScope, GoogleCalendar, Meeting, ReminderReceipt,
+    CalendarDay, CalendarScope, GoogleCalendar, Meeting, ObservedReminder, ReminderReceipt,
 };
 #[cfg(feature = "mcp")]
 use agent_rs::mcp::{McpClient, McpOptions, McpTool, ServerIdentity, ToolDefinition, ToolPolicy};

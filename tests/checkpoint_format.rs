@@ -325,3 +325,29 @@ async fn opening_foreign_or_unsupported_sqlite_file_leaves_it_untouched() {
         .unwrap();
     assert_eq!(mode, "delete");
 }
+
+#[test]
+fn legacy_uuid_json_round_trips_transparently_with_newtype_ids() {
+    let raw = "01234567-89ab-cdef-0123-456789abcdef";
+    let run_id: RunId = serde_json::from_str(&format!("\"{raw}\"")).unwrap();
+    let steering_id: SteeringId = serde_json::from_str(&format!("\"{raw}\"")).unwrap();
+    assert_eq!(
+        serde_json::to_string(&run_id).unwrap(),
+        format!("\"{raw}\"")
+    );
+    assert_eq!(
+        serde_json::to_string(&steering_id).unwrap(),
+        format!("\"{raw}\"")
+    );
+    let entry: HistoryEntry = serde_json::from_str(&format!(
+        r#"{{"Steering":{{"id":"{raw}","instruction":"stay on topic"}}}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        entry,
+        HistoryEntry::Steering {
+            id: steering_id,
+            instruction: "stay on topic".into(),
+        }
+    );
+}
