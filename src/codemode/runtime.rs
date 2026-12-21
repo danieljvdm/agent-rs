@@ -91,6 +91,7 @@ pub struct Answer {
 /// Bounds on one script, beside the limits of the run it belongs to. They are part of the
 /// agent's binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[must_use]
 #[non_exhaustive]
 pub struct ScriptLimits {
     /// Bytes the interpreter may allocate. Default 64 MiB.

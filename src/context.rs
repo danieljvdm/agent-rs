@@ -456,18 +456,19 @@ fn select_history(
 /// array fits `room`. Returns the array's size, zero when no item is kept.
 fn fit_derived(items: &mut Vec<Value>, cap: usize, room: usize) -> usize {
     let mut bytes = 2_usize;
-    let mut index = 0;
-    while index < items.len() {
+    let mut kept = 0_usize;
+    items.retain(|item| {
         let next = bytes
-            .saturating_add(encoded_len(&items[index]))
-            .saturating_add(usize::from(index > 0));
+            .saturating_add(encoded_len(item))
+            .saturating_add(usize::from(kept > 0));
         if next <= cap {
             bytes = next;
-            index += 1;
+            kept += 1;
+            true
         } else {
-            items.remove(index);
+            false
         }
-    }
+    });
     while bytes > room
         && let Some(item) = items.pop()
     {
@@ -597,6 +598,44 @@ mod tests {
             }
         }
         assert!(cases > 1_000);
+    }
+
+    #[test]
+    fn fit_derived_matches_removal_oracle() {
+        fn oracle(items: &mut Vec<Value>, cap: usize, room: usize) -> usize {
+            let mut bytes = 2_usize;
+            let mut index = 0;
+            while index < items.len() {
+                let next = bytes
+                    .saturating_add(encoded_len(&items[index]))
+                    .saturating_add(usize::from(index > 0));
+                if next <= cap {
+                    bytes = next;
+                    index += 1;
+                } else {
+                    items.remove(index);
+                }
+            }
+            while bytes > room
+                && let Some(item) = items.pop()
+            {
+                bytes -= encoded_len(&item) + usize::from(!items.is_empty());
+            }
+            if items.is_empty() { 0 } else { bytes }
+        }
+        let base: Vec<Value> = [20, 2, 15, 1, 30, 5, 3]
+            .into_iter()
+            .map(|n| json!("x".repeat(n)))
+            .collect();
+        for cap in 0..=60 {
+            for room in [0, 5, 15, 30, 60] {
+                let mut actual = base.clone();
+                let mut expected = base.clone();
+                let a_bytes = fit_derived(&mut actual, cap, room);
+                let e_bytes = oracle(&mut expected, cap, room);
+                assert_eq!((a_bytes, actual), (e_bytes, expected), "cap={cap} room={room}");
+            }
+        }
     }
 }
 

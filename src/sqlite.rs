@@ -83,6 +83,7 @@ impl std::fmt::Debug for SqliteKey {
 }
 /// How [`SqliteStore::open_with`] opens its database.
 #[derive(Clone, Debug, Default)]
+#[must_use]
 #[non_exhaustive]
 pub struct SqliteOptions {
     /// Encrypts the database file and its write-ahead log with this key, through

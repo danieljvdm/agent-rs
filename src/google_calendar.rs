@@ -64,6 +64,7 @@ const MAX_TITLE_BYTES: usize = 256;
 /// the tools' versions, so a stored run resumed against another calendar, endpoint or day fails
 /// the agent's binding check.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[must_use]
 #[non_exhaustive]
 pub struct CalendarScope {
     /// The calendar whose meetings `read_calendar` returns.

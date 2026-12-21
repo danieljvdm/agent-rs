@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 /// What a tool knows about the call it executes, passed to [`Tool::execute`] and
 /// [`Tool::cleanup`].
 #[derive(Clone)]
+#[must_use]
 #[non_exhaustive]
 pub struct ToolContext {
     /// The run making the call.

@@ -480,14 +480,26 @@ impl Definition {
             .ok_or_else(|| Error::incompatible(format!("tool contract differs: {}", op.call.name)))
     }
 }
+/// Why a compaction summary call was triggered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactionTrigger {
+    /// The estimated prompt reached the context window's compaction threshold.
+    Threshold,
+    /// The provider rejected the turn as too large, so the compaction cuts deeper.
+    ProviderOverflow,
+}
+impl CompactionTrigger {
+    fn is_forced(self) -> bool {
+        matches!(self, Self::ProviderOverflow)
+    }
+}
 /// What one model call is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     /// A turn of the conversation.
     Chat,
-    /// The summary request of a compaction: `true` when the provider rejected the turn as too
-    /// large, which cuts deeper than the estimate alone would.
-    Compact(bool),
+    /// The summary request of a compaction.
+    Compact(CompactionTrigger),
 }
 /// What one operation runs: a tool, or a delegation to a child agent.
 #[derive(Clone, Copy)]
@@ -787,6 +799,7 @@ impl Checkpoint for MemoryCheckpoint {
 /// let control = RunControl::default().with_cancel(cancel.clone());
 /// ```
 #[derive(Clone, Default)]
+#[must_use]
 #[non_exhaustive]
 pub struct RunControl {
     /// Cancelling it settles the run as [`Settlement::Cancelled`], interrupting the work in
@@ -971,8 +984,13 @@ impl Definition {
                             .await;
                         }
                         if self.compaction_due(state) {
-                            self.model_turn(state, checkpoint, &control, Turn::Compact(false))
-                                .await
+                            self.model_turn(
+                                state,
+                                checkpoint,
+                                &control,
+                                Turn::Compact(CompactionTrigger::Threshold),
+                            )
+                            .await
                         } else {
                             match self
                                 .model_turn(state, checkpoint, &control, Turn::Chat)
@@ -988,7 +1006,7 @@ impl Definition {
                                         state,
                                         checkpoint,
                                         &control,
-                                        Turn::Compact(true),
+                                        Turn::Compact(CompactionTrigger::ProviderOverflow),
                                     )
                                     .await
                                 }
@@ -1154,10 +1172,10 @@ impl Definition {
                 gen_ai.usage.input_tokens = Empty, gen_ai.usage.output_tokens = Empty,
                 response_bytes = Empty, time_to_first_delta_ms = Empty, outcome = Empty, error.type = Empty
             ),
-            Turn::Compact(forced) => tracing::info_span!("compact",
+            Turn::Compact(trigger) => tracing::info_span!("compact",
                 otel.name = %format_args!("compact {}", self.config.model), otel.kind = "client",
                 gen_ai.operation.name = "chat", gen_ai.request.model = %self.config.model,
-                turn = model_turn, forced, summarized = Empty,
+                turn = model_turn, forced = trigger.is_forced(), summarized = Empty,
                 gen_ai.usage.input_tokens = Empty, gen_ai.usage.output_tokens = Empty,
                 response_bytes = Empty, time_to_first_delta_ms = Empty, outcome = Empty, error.type = Empty
             ),
@@ -1186,8 +1204,10 @@ impl Definition {
             let _cancel_guard = operation_cancel.clone().drop_guard();
             let outcome = {
                 let future = async {
-                    let window = self.context_window.as_ref();
-                    let estimate = self.estimate(state);
+                    let window = self
+                        .context_window
+                        .as_ref()
+                        .map(|window| (window, self.estimate(state)));
                     // Assemble context after the dispatch checkpoint and inside the operation's
                     // deadline, so the checkpoint can contribute history and preparation is bounded.
                     let (mut history, derived_context, derived_bytes) =
@@ -1201,7 +1221,8 @@ impl Definition {
                     // What it sends is the start of the turn's own context, so a provider's
                     // prefix cache serves it.
                     let summary = match (turn, window) {
-                        (Turn::Compact(forced), Some(window)) => {
+                        (Turn::Compact(trigger), Some((window, estimate))) => {
+                            let forced = trigger.is_forced();
                             let floor = (self.cut(state, forced))
                                 .ok_or_else(|| Error::context("nothing is left to compact"))?;
                             let kept = (state.prior_context.iter().chain(&state.history))
@@ -1216,13 +1237,7 @@ impl Definition {
                                 window.summary_context_bytes(estimate.density, overhead, forced);
                             // Its oldest entries are left out if even that does not fit, after
                             // the earlier summary it must carry forward.
-                            let first = usize::from(matches!(
-                                history.first(),
-                                Some(HistoryEntry::Compaction { .. })
-                            ));
-                            while history.len() > first + 1 && encoded_len(&history) > max_bytes {
-                                history.remove(first);
-                            }
+                            let first = trim_summary_history(&mut history, max_bytes);
                             if history.len() <= first {
                                 return Err(Error::context("nothing to summarize"));
                             }
@@ -1252,7 +1267,7 @@ impl Definition {
                             output_schema = Arc::new(json!({"type": "string"}));
                         }
                     }
-                    if let Some(window) = window {
+                    if let Some((window, estimate)) = window {
                         let request_estimate = estimate.without_unused_derived(unused_derived);
                         // A summary request's context may have been cut, so it is measured as
                         // sent, and it never needs more than the longest summary that is used.
@@ -1397,7 +1412,7 @@ impl Definition {
                 }
                 WorkOutcome::TimedOut => Err(Error::provider("model operation timed out")),
             };
-            if let Turn::Compact(forced) = turn {
+            if let Turn::Compact(trigger) = turn {
                 if is_expired(state) {
                     return settle(
                         self,
@@ -1411,7 +1426,8 @@ impl Definition {
                 cleanup
                     .map_err(|_| Error::provider("model cleanup timed out"))?
                     .map_err(provider_error)?;
-                let summarized = self.record_compaction(state, forced, response_result)?;
+                let summarized =
+                    self.record_compaction(state, trigger.is_forced(), response_result)?;
                 span.record("summarized", summarized);
                 if (state.usage.input_tokens).saturating_add(state.usage.output_tokens)
                     > state.limits.max_tokens
@@ -2013,25 +2029,34 @@ async fn finish_tool_batch(
     {
         return Ok(());
     }
-    let result = |op: &Operation| match &op.status {
-        OperationStatus::Complete(result) => result.clone(),
-        _ => unreachable!(),
-    };
+    if state.pending_response.is_none() {
+        return Err(Error::input("tool batch has no model response"));
+    }
     let effect = |op: &Operation| op.spec.retry != RetryPolicy::ReadOnly;
     let mut left = budget.map(|budget| {
         let effects: usize = (state.operations.iter())
             .filter(|op| effect(op))
-            .map(|op| encoded_len(&result(op).value))
+            .map(|op| match &op.status {
+                OperationStatus::Complete(result) => encoded_len(&result.value),
+                _ => unreachable!(),
+            })
             .sum();
         budget.saturating_sub(effects)
     });
-    let results = (state.operations.iter())
+    let response = state
+        .pending_response
+        .take()
+        .expect("checked pending_response above");
+    let results = (state.operations.drain(..))
         .map(|op| {
-            let result = result(op);
+            let is_effect = effect(&op);
+            let OperationStatus::Complete(result) = op.status else {
+                unreachable!()
+            };
             let (Some(budget), Some(left)) = (budget, left.as_mut()) else {
                 return result;
             };
-            if effect(op) {
+            if is_effect {
                 return result;
             }
             let bytes = encoded_len(&result.value);
@@ -2040,7 +2065,7 @@ async fn finish_tool_batch(
                 return result;
             }
             ToolResult {
-                call_id: result.call_id.clone(),
+                call_id: result.call_id,
                 value: Value::String(format!(
                     "the call finished, but its output of {bytes} bytes was not kept: the tool \
                      outputs of one turn may total {budget} bytes in this context window, and \
@@ -2050,16 +2075,49 @@ async fn finish_tool_batch(
             }
         })
         .collect();
-    let response = state
-        .pending_response
-        .take()
-        .ok_or_else(|| Error::input("tool batch has no model response"))?;
     state
         .history
         .push(HistoryEntry::Exchange { response, results });
-    state.operations.clear();
     state.phase = Phase::Ready;
     commit(checkpoint, state, control).await
+}
+
+/// Drops oldest entries after any leading compaction so the remaining JSON array fits
+/// `max_bytes`, keeping at least the leading compaction (if any) and the final entry. Returns the
+/// index of the first droppable entry (0 or 1).
+fn trim_summary_history(history: &mut Vec<HistoryEntry>, max_bytes: usize) -> usize {
+    let first = usize::from(matches!(
+        history.first(),
+        Some(HistoryEntry::Compaction { .. })
+    ));
+    if history.len() <= first + 1 {
+        return first;
+    }
+    let last = history.len() - 1;
+    let mut bytes = 2_usize
+        .saturating_add(if first == 1 {
+            encoded_len(&history[0]).saturating_add(1)
+        } else {
+            0
+        })
+        .saturating_add(encoded_len(&history[last]));
+    let mut keep_from = last;
+    if bytes <= max_bytes {
+        for index in (first..last).rev() {
+            let next = bytes
+                .saturating_add(encoded_len(&history[index]))
+                .saturating_add(1);
+            if next > max_bytes {
+                break;
+            }
+            bytes = next;
+            keep_from = index;
+        }
+    }
+    if keep_from > first {
+        history.drain(first..keep_from);
+    }
+    first
 }
 /// Not yet started in this process: never dispatched, or dispatched before a crash and safe to retry.
 fn is_runnable(op: &Operation) -> bool {
@@ -3156,5 +3214,78 @@ mod telemetry_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn no_window_turn_skips_prompt_estimation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for (n, expected) in [(0, 2), (100, 102), (1_000, 1_002)] {
+            let model = crate::ScriptedModel::new(vec![ModelResponse::final_output(json!("ok"))]);
+            let agent = Agent::builder("test", Arc::new(model)).build().unwrap();
+            let prior = vec![HistoryEntry::Input(json!("earlier")); n];
+            let mut run = agent.new_run("c", json!("hello"), &prior, None).unwrap();
+            let count = crate::context::count_encodings(|| {
+                runtime
+                    .block_on(agent.drive(&mut run, &MemoryCheckpoint, RunControl::default()))
+                    .unwrap();
+            });
+            assert!(run.is_terminal());
+            assert_eq!(count, expected, "prior entries {n}");
+        }
+    }
+
+    #[test]
+    fn trim_summary_history_matches_iterative_oracle_and_encodes_linearly() {
+        fn oracle(history: &mut Vec<HistoryEntry>, max_bytes: usize) -> usize {
+            let first = usize::from(matches!(
+                history.first(),
+                Some(HistoryEntry::Compaction { .. })
+            ));
+            while history.len() > first + 1 && encoded_len(history) > max_bytes {
+                history.remove(first);
+            }
+            first
+        }
+        let sizes = [1, 13, 4, 29, 0, 17, 7];
+        for has_compaction in [false, true] {
+            for count in 0..=7 {
+                let mut base = Vec::new();
+                if has_compaction {
+                    base.push(HistoryEntry::Compaction {
+                        summary: "earlier summary".into(),
+                        kept: 2,
+                    });
+                }
+                for i in 0..count {
+                    base.push(HistoryEntry::Input(json!(
+                        "a".repeat(sizes[i % sizes.len()])
+                    )));
+                }
+                let total = encoded_len(&base);
+                for max in 0..=total + 4 {
+                    let mut actual = base.clone();
+                    let mut expected = base.clone();
+                    let actual_first = trim_summary_history(&mut actual, max);
+                    let expected_first = oracle(&mut expected, max);
+                    assert_eq!(actual_first, expected_first);
+                    assert_eq!(
+                        actual, expected,
+                        "compaction={has_compaction} count={count} max={max}"
+                    );
+                }
+            }
+        }
+        // Linear encoding count: 100 entries dropped down to the last fits in <= 101 encodings.
+        let mut large: Vec<_> = (0..100)
+            .map(|i| HistoryEntry::Input(json!(format!("entry-{i:04}"))))
+            .collect();
+        let calls = crate::context::count_encodings(|| {
+            trim_summary_history(&mut large, 30);
+        });
+        assert_eq!(large.len(), 1);
+        assert!(calls <= 101, "expected linear encodings, got {calls}");
     }
 }

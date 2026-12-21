@@ -104,6 +104,7 @@ pub type RunId = Uuid;
 /// run it accepts, so a stored run resumes only under the limits it was accepted with. Times are
 /// held in whole milliseconds because that is how they are recorded.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[must_use]
 #[non_exhaustive]
 pub struct Limits {
     /// Model calls per run, counting every attempt. The run stops with
@@ -448,6 +449,7 @@ pub enum Execution {
 /// keeps the spec it was called under: a stored run resumes only if each tool it called still
 /// has an equal spec. Change [`version`](Self::version) whenever the tool's behaviour changes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[must_use]
 #[non_exhaustive]
 pub struct ToolSpec {
     /// The name the model calls the tool by, unique within an agent and 1..=256 bytes.
@@ -850,7 +852,8 @@ impl RunState {
 #[non_exhaustive]
 pub enum Resolution {
     /// Answers [`OperationStatus::Approval`]. `true` lets the call run; `false` records the
-    /// error result `{"error":"approval denied"}` for the model without running it.
+    /// error result `{"error":"approval denied"}` for the model without running it. Prefer
+    /// [`Resolution::approve`] and [`Resolution::deny`] for readability.
     Approve(bool),
     /// Answers [`WaitRequest::Input`]: the value becomes the call's result. At most
     /// [`Limits::max_tool_output_bytes`] once encoded.
@@ -858,6 +861,16 @@ pub enum Resolution {
     /// Answers [`OperationStatus::Unknown`] with what actually happened. The result must name the
     /// call and fit [`Limits::max_tool_output_bytes`]. Allowed after the run settled.
     Reconcile(ToolResult),
+}
+impl Resolution {
+    /// Approves an [`OperationStatus::Approval`] call so it may run.
+    pub fn approve() -> Self {
+        Self::Approve(true)
+    }
+    /// Denies an [`OperationStatus::Approval`] call, recording an approval-denied error result.
+    pub fn deny() -> Self {
+        Self::Approve(false)
+    }
 }
 /// A transient, best-effort progress notification attributed to the run that produced it.
 ///

@@ -79,6 +79,7 @@ use tracing::Instrument;
 ///
 /// [`ChildResult`]: crate::ChildResult
 #[derive(Clone)]
+#[must_use]
 pub struct Subagent {
     spec: ToolSpec,
     agent: Agent,

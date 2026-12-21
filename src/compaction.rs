@@ -40,6 +40,7 @@ const FALLBACK_MESSAGE_BYTES: usize = 400;
 /// It is part of the agent's [`binding`](crate::Agent::binding), so a stored run resumes only
 /// under the window it was accepted with.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[must_use]
 #[non_exhaustive]
 pub struct ContextWindow {
     /// Tokens one request to the model may hold, prompt and answer together. At least 1,024.

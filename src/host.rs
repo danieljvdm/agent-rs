@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 ///     .with_poll_interval(Duration::from_millis(50));
 /// ```
 #[derive(Clone)]
+#[must_use]
 #[non_exhaustive]
 pub struct HostOptions {
     /// Runs driven at once, 1..=1024. A run waiting for approval, input or a timer holds no
@@ -108,6 +109,7 @@ impl Drop for ExitGuard {
 /// The resident host for one store. With a concrete `S`, store-specific extensions can add
 /// host methods through `impl<S: DurableStore + Extension> Host<S>`, and `host.store()`
 /// reaches the store's own API. `Host<dyn DurableStore>` selects storage at run time.
+#[must_use = "dropping a Host requests shutdown without awaiting cleanup; call shutdown().await"]
 pub struct Host<S: DurableStore + ?Sized> {
     store: Arc<S>,
     agents: Arc<HashMap<String, Agent>>,

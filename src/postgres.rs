@@ -81,6 +81,7 @@ const CONTEXT_PAGE: usize = 64;
 /// let options = PostgresOptions::default().with_operation_timeout(Duration::from_secs(5));
 /// ```
 #[derive(Clone, Debug)]
+#[must_use]
 #[non_exhaustive]
 pub struct PostgresOptions {
     /// Deadline for connecting, for initializing the schema, for each queued job once it

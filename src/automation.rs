@@ -31,6 +31,7 @@ const MAX_MS: u64 = i64::MAX as u64;
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[must_use]
 #[non_exhaustive]
 pub struct IntervalAutomation {
     /// The conversation every firing submits to, 1..=1024 bytes.
@@ -194,6 +195,7 @@ pub struct Occurrence {
 /// assert_eq!(options.max_per_fire, 64);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
 #[non_exhaustive]
 pub struct AutomationOptions {
     /// Unsettled runs created by any automation in the store, waiting or not, including those

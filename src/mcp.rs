@@ -93,6 +93,7 @@ impl ServerIdentity {
 /// Bounds on one connection, shared by every call on it, from every run. Start from
 /// [`McpOptions::default`] and set what differs. Each limit must be positive.
 #[derive(Clone, Debug)]
+#[must_use]
 #[non_exhaustive]
 pub struct McpOptions {
     /// Bytes of one JSON-RPC message in either direction. Default 1 MiB.
@@ -162,6 +163,7 @@ impl McpOptions {
 /// again once its outcome is unknown. [`RetryPolicy::Idempotent`] is rejected, because MCP has
 /// no general way to deduplicate a call.
 #[derive(Clone, Debug)]
+#[must_use]
 #[non_exhaustive]
 pub struct ToolPolicy {
     /// See [`ToolSpec::retry`]. Default [`RetryPolicy::Never`].
