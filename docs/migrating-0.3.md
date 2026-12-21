@@ -85,3 +85,8 @@ let observed: Vec<ObservedReminder> = calendar.reminders(&cancel).await?;
 ```
 
 `ObservedReminder` carries the same `reminder_id`, `title`, `at`, and `idempotency_key` fields.
+
+## 4. Behavioral and binding bounds (when upgrading from `0.2.4`)
+
+- **64-level JSON nesting depth bound:** Inputs, model outputs, tool arguments/results, resolutions, bindings, and committed progress are bounded to at most 64 levels of JSON container nesting so persisted envelopes always deserialize within `serde_json`'s 128-level recursion limit. Preexisting settled `0.2.x` runs remain readable (`status`/`history`/`operations`) as long as their persisted JSON fits `serde_json`'s decoder limit. If an unsettled pre-upgrade run carries values deeper than 64 levels in its current operations or pending response, finish it before upgrading or cancel/reconcile it with bounded (≤ 64-level) values so later commits succeed. See `docs/durability.md`.
+- **`codemode` output-schema binding change:** `typed_tool` now generates output schemas with `schemars`'s serialization contract (`for_serialize()`), so `Option<T>` fields without `#[serde(skip_serializing_if = "Option::is_none")]` emit as required nullable properties (`T | null`) rather than optional (`?: T | null`), updating bound code-mode tool descriptions for those types. Finish in-flight durable runs bound to affected code-mode tools before upgrading, or adopt the updated binding. See `docs/codemode.md`.
