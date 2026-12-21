@@ -497,10 +497,12 @@ impl GoogleCalendar {
     /// an event against an independently recorded approved [`Operation`]. The listing is
     /// intentionally fail-closed: if any event's `summary` was edited after creation so it no
     /// longer matches `agentRsTitle`, or violates reminder shape, `reminders` returns
-    /// [`Error::Tool`] rather than returning a partial or silently edited list. Legacy `0.2.4`
-    /// events without `agentRsTitle` remain readable and reconcilable; note that rolling back to
-    /// `0.2.4` after creating reminders with `agentRsTitle` will cause `0.2.4` to reject those
-    /// newer events because it expects the older 4-key private metadata map.
+    /// [`Error::Tool`] rather than returning a partial or silently edited list. Legacy events
+    /// created by earlier releases before `agentRsTitle` was introduced (including `0.2.4` and
+    /// `0.2.5`) remain readable and reconcilable; note that rolling back to an earlier release
+    /// without `agentRsTitle` support (such as `0.2.4` or `0.2.5`) after creating reminders with
+    /// `agentRsTitle` will cause that older release to reject those newer events because it
+    /// expects the older 4-key private metadata map.
     pub async fn reminders(&self, cancel: &CancellationToken) -> Result<Vec<ObservedReminder>> {
         let filter = format!("agentRsScope={}", self.scope_id);
         let events = self

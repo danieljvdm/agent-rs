@@ -231,15 +231,40 @@ impl Checkpoint for MemoryStore {
         if state.history.len() < stored.history.len() {
             return Err(Error::input("history is append-only"));
         }
-        crate::types::check_persisted_phase_depth(&state.phase).map_err(Error::input)?;
-        if let Some(response) = &state.pending_response {
-            crate::types::check_persisted_response_depth(response).map_err(Error::input)?;
-        }
-        for op in &state.operations {
-            crate::types::check_persisted_operation_depth(op).map_err(Error::input)?;
+        let progress_depth = crate::types::classify_progress_depth(
+            &state.phase,
+            state.pending_response.as_ref(),
+            &state.operations,
+        )?;
+        if progress_depth.needs_verify() {
+            #[derive(serde::Serialize)]
+            struct ProgressRef<'a> {
+                phase: &'a Phase,
+                pending_response: &'a Option<crate::ModelResponse>,
+                operations: &'a [Operation],
+            }
+            #[derive(serde::Deserialize)]
+            struct Progress {
+                #[allow(dead_code)]
+                phase: Phase,
+                #[allow(dead_code)]
+                pending_response: Option<crate::ModelResponse>,
+                #[allow(dead_code)]
+                operations: Vec<Operation>,
+            }
+            let encoded = serde_json::to_string(&ProgressRef {
+                phase: &state.phase,
+                pending_response: &state.pending_response,
+                operations: &state.operations,
+            })
+            .map_err(Error::input)?;
+            crate::types::verify_persisted_envelope::<Progress>(&encoded)?;
         }
         for entry in &state.history[stored.history.len()..] {
-            crate::types::check_persisted_entry_depth(entry).map_err(Error::input)?;
+            if crate::types::classify_entry_depth(entry)?.needs_verify() {
+                let encoded = serde_json::to_string(entry).map_err(Error::input)?;
+                crate::types::verify_persisted_envelope::<HistoryEntry>(&encoded)?;
+            }
         }
         let revision = advance(state.revision, "revision")?;
         let mut appended = state.history[stored.history.len()..].to_vec();

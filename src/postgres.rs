@@ -34,8 +34,8 @@
 //! byte for byte; discovery reads the stored `wake_at` and `recover` columns, never JSON.
 use crate::store;
 use crate::types::{
-    MAX_COMPAT_JSON_DEPTH, STATE_VERSION, check_json_depth_limit, check_persisted_entry_depth,
-    check_persisted_operation_depth, check_persisted_phase_depth, check_persisted_response_depth,
+    STATE_VERSION, classify_entry_depth, classify_operation_depth, classify_progress_depth,
+    classify_value_depth, verify_persisted_envelope,
 };
 use crate::{
     Agent, AttachedChild, Checkpoint, CheckpointPosition, DurableStore, Error, ErrorDetail,
@@ -341,21 +341,40 @@ impl Delta {
         history_from: usize,
         wake_now: bool,
     ) -> Result<Self> {
-        check_persisted_phase_depth(&state.phase).map_err(Error::input)?;
-        if let Some(response) = &state.pending_response {
-            check_persisted_response_depth(response).map_err(Error::input)?;
+        let progress_depth = classify_progress_depth(
+            &state.phase,
+            state.pending_response.as_ref(),
+            &state.operations,
+        )?;
+        let progress = encode(&ProgressRef::of(state))?;
+        if progress_depth.needs_verify() {
+            verify_persisted_envelope::<Progress>(&progress)?;
         }
-        for op in &state.operations {
-            check_persisted_operation_depth(op).map_err(Error::input)?;
-        }
+        let mut history = Vec::with_capacity(state.history.len().saturating_sub(history_from));
         for entry in &state.history[history_from..] {
-            check_persisted_entry_depth(entry).map_err(Error::input)?;
+            let depth = classify_entry_depth(entry)?;
+            let encoded = encode(entry)?;
+            if depth.needs_verify() {
+                verify_persisted_envelope::<HistoryEntry>(&encoded)?;
+            }
+            history.push(encoded);
+        }
+        let mut call_ids = Vec::with_capacity(state.operations.len());
+        let mut operations = Vec::with_capacity(state.operations.len());
+        for op in &state.operations {
+            let depth = classify_operation_depth(op)?;
+            let encoded = encode(op)?;
+            if depth.needs_verify() {
+                verify_persisted_envelope::<Operation>(&encoded)?;
+            }
+            call_ids.push(op.call.id.clone());
+            operations.push(encoded);
         }
         Ok(Self {
             id: state.id.to_string(),
             conversation: state.conversation_id.clone(),
             revision: int(revision)?,
-            progress: encode(&ProgressRef::of(state))?,
+            progress,
             settled: state.is_terminal(),
             wake_at: if wake_now {
                 Some(0)
@@ -365,16 +384,9 @@ impl Delta {
             recover: state.needs_recovery(),
             history_len: int(state.history.len() as u64)?,
             history_from: int(history_from as u64)?,
-            history: state.history[history_from..]
-                .iter()
-                .map(encode)
-                .collect::<Result<_>>()?,
-            call_ids: state
-                .operations
-                .iter()
-                .map(|op| op.call.id.clone())
-                .collect(),
-            operations: state.operations.iter().map(encode).collect::<Result<_>>()?,
+            history,
+            call_ids,
+            operations,
             children: Children::default(),
         })
     }
@@ -429,15 +441,14 @@ impl Children {
                 .map(|(_, len)| len)
                 .filter(|len| *len <= child.history.len())
                 .unwrap_or(0);
-            check_persisted_phase_depth(&child.phase).map_err(Error::input)?;
-            if let Some(response) = &child.pending_response {
-                check_persisted_response_depth(response).map_err(Error::input)?;
-            }
-            for op in &child.operations {
-                check_persisted_operation_depth(op).map_err(Error::input)?;
-            }
-            for entry in &child.history[from..] {
-                check_persisted_entry_depth(entry).map_err(Error::input)?;
+            let progress_depth = classify_progress_depth(
+                &child.phase,
+                child.pending_response.as_ref(),
+                &child.operations,
+            )?;
+            let progress = encode(&ProgressRef::of(child))?;
+            if progress_depth.needs_verify() {
+                verify_persisted_envelope::<Progress>(&progress)?;
             }
             let position = int(out.ids.len() as u64 + 1)?;
             out.ids.push(child.id.to_string());
@@ -445,34 +456,51 @@ impl Children {
             out.call_ids.push(attached.call_id.clone());
             out.conversations.push(child.conversation_id.clone());
             out.revisions.push(int(child.revision)?);
-            out.progress.push(encode(&ProgressRef::of(child))?);
+            out.progress.push(progress);
             out.history_lens.push(int(child.history.len() as u64)?);
             out.history_froms.push(int(from as u64)?);
             let whole = known.is_none();
-            if whole {
-                check_json_depth_limit(&child.binding, MAX_COMPAT_JSON_DEPTH)
-                    .map_err(Error::input)?;
-                check_json_depth_limit(&child.input, MAX_COMPAT_JSON_DEPTH)
-                    .map_err(Error::input)?;
-            }
+            let (binding, input) = if whole {
+                let binding_depth = classify_value_depth(&child.binding)?;
+                let binding = encode(&child.binding)?;
+                if binding_depth.needs_verify() {
+                    verify_persisted_envelope::<Value>(&binding)?;
+                }
+                let input_depth = classify_value_depth(&child.input)?;
+                let input = encode(&child.input)?;
+                if input_depth.needs_verify() {
+                    verify_persisted_envelope::<Value>(&input)?;
+                }
+                (Some(binding), Some(input))
+            } else {
+                (None, None)
+            };
             out.agent_ids.push(whole.then(|| child.agent_id.clone()));
-            out.bindings
-                .push(whole.then(|| encode(&child.binding)).transpose()?);
-            out.inputs
-                .push(whole.then(|| encode(&child.input)).transpose()?);
+            out.bindings.push(binding);
+            out.inputs.push(input);
             out.limits
                 .push(whole.then(|| encode(&child.limits)).transpose()?);
             out.expires_at
                 .push(sql_time(child.expires_at_ms).filter(|_| whole));
             for (ordinal, entry) in child.history.iter().enumerate().skip(from) {
+                let depth = classify_entry_depth(entry)?;
+                let encoded = encode(entry)?;
+                if depth.needs_verify() {
+                    verify_persisted_envelope::<HistoryEntry>(&encoded)?;
+                }
                 out.entry_children.push(position);
                 out.entry_ordinals.push(int(ordinal as u64)?);
-                out.entries.push(encode(entry)?);
+                out.entries.push(encoded);
             }
             for op in &child.operations {
+                let depth = classify_operation_depth(op)?;
+                let encoded = encode(op)?;
+                if depth.needs_verify() {
+                    verify_persisted_envelope::<Operation>(&encoded)?;
+                }
                 out.operation_children.push(position);
                 out.operation_call_ids.push(op.call.id.clone());
-                out.operations.push(encode(op)?);
+                out.operations.push(encoded);
             }
         }
         Ok(out)

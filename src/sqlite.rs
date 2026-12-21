@@ -22,8 +22,8 @@ mod children;
 use crate::steering::Boundary;
 use crate::store;
 use crate::types::{
-    STATE_VERSION, check_persisted_entry_depth, check_persisted_operation_depth,
-    check_persisted_phase_depth, check_persisted_response_depth,
+    STATE_VERSION, classify_entry_depth, classify_operation_depth, classify_progress_depth,
+    verify_persisted_envelope,
 };
 use crate::{
     Agent, Checkpoint, CheckpointPosition, DurableStore, Error, HistoryEntry, HostSlot,
@@ -318,15 +318,29 @@ impl Delta {
         wake_now: bool,
         steering: Boundary,
     ) -> Result<Self> {
-        check_persisted_phase_depth(phase).map_err(Error::input)?;
-        if let Some(response) = &state.pending_response {
-            check_persisted_response_depth(response).map_err(Error::input)?;
+        let progress_depth =
+            classify_progress_depth(phase, state.pending_response.as_ref(), &state.operations)?;
+        let progress = encode(&ProgressRef::with_phase(state, phase))?;
+        if progress_depth.needs_verify() {
+            verify_persisted_envelope::<Progress>(&progress)?;
         }
-        for op in &state.operations {
-            check_persisted_operation_depth(op).map_err(Error::input)?;
-        }
+        let mut history = Vec::with_capacity(state.history.len().saturating_sub(history_from));
         for entry in &state.history[history_from..] {
-            check_persisted_entry_depth(entry).map_err(Error::input)?;
+            let depth = classify_entry_depth(entry)?;
+            let encoded = encode(entry)?;
+            if depth.needs_verify() {
+                verify_persisted_envelope::<HistoryEntry>(&encoded)?;
+            }
+            history.push(encoded);
+        }
+        let mut operations = Vec::with_capacity(state.operations.len());
+        for op in &state.operations {
+            let depth = classify_operation_depth(op)?;
+            let encoded = encode(op)?;
+            if depth.needs_verify() {
+                verify_persisted_envelope::<Operation>(&encoded)?;
+            }
+            operations.push((op.call.id.clone(), encoded));
         }
         let settled = matches!(phase, Phase::Settled(_));
         let wake_at = if wake_now
@@ -349,21 +363,14 @@ impl Delta {
             id: state.id.to_string(),
             conversation: state.conversation_id.clone(),
             revision,
-            progress: encode(&ProgressRef::with_phase(state, phase))?,
+            progress,
             settled,
             wake_at,
             recover,
             history_len: state.history.len(),
             history_from,
-            history: state.history[history_from..]
-                .iter()
-                .map(encode)
-                .collect::<Result<_>>()?,
-            operations: state
-                .operations
-                .iter()
-                .map(|op| Ok((op.call.id.clone(), encode(op)?)))
-                .collect::<Result<_>>()?,
+            history,
+            operations,
             steering,
             children: Vec::new(),
         })
