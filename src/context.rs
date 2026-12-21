@@ -399,7 +399,7 @@ fn select_history(
     derived: &mut Vec<Value>,
     max_derived_bytes: usize,
     pinned: impl Fn(&HistoryEntry) -> bool,
-) -> Result<Vec<HistoryEntry>> {
+) -> Result<(Vec<HistoryEntry>, usize)> {
     let latest_exchange = latest_exchange(history);
     let is_pinned = |index: usize| pins(history, index, latest_exchange, &pinned);
     let compacted = compacted(prior, history);
@@ -419,7 +419,8 @@ fn select_history(
             return Err(too_large());
         }
     }
-    window.max -= fit_derived(derived, max_derived_bytes, max_bytes - window.bytes);
+    let derived_bytes = fit_derived(derived, max_derived_bytes, max_bytes - window.bytes);
+    window.max -= derived_bytes;
     let floor = compacted.map_or(0, |compacted| compacted.floor);
     let is_compaction = |entry: &HistoryEntry| matches!(entry, HistoryEntry::Compaction { .. });
     // Run history at or after `cut` is kept whole; before it, only pinned entries survive.
@@ -448,7 +449,7 @@ fn select_history(
             .map(|(_, entry)| entry),
     );
     selected.extend(optional.filter(|entry| !is_compaction(entry)).cloned());
-    Ok(selected)
+    Ok((selected, derived_bytes))
 }
 
 /// Keeps the items whose array fits `cap`, in order, then drops the lowest-priority items until the
@@ -482,15 +483,16 @@ pub(crate) async fn assemble(
     state: &RunState,
     policy: Option<&(Arc<dyn ContextPolicy>, usize)>,
     cancel: &CancellationToken,
-) -> Result<(Vec<HistoryEntry>, Vec<Value>)> {
+) -> Result<(Vec<HistoryEntry>, Vec<Value>, usize)> {
     let (prior, history, max_bytes) = (
         &state.prior_context,
         &state.history,
         state.limits.max_context_bytes,
     );
     let Some((policy, max_derived_bytes)) = policy else {
-        let history = select_history(prior, history, max_bytes, &mut Vec::new(), 0, |_| false)?;
-        return Ok((history, Vec::new()));
+        let (history, _) =
+            select_history(prior, history, max_bytes, &mut Vec::new(), 0, |_| false)?;
+        return Ok((history, Vec::new(), 0));
     };
     let mut derived = policy
         .prepare(
@@ -503,7 +505,7 @@ pub(crate) async fn assemble(
             cancel.clone(),
         )
         .await?;
-    let history = select_history(
+    let (history, derived_bytes) = select_history(
         prior,
         history,
         max_bytes,
@@ -511,7 +513,7 @@ pub(crate) async fn assemble(
         *max_derived_bytes,
         |entry| policy.pinned(entry),
     )?;
-    Ok((history, derived))
+    Ok((history, derived, derived_bytes))
 }
 
 #[cfg(test)]
@@ -583,7 +585,9 @@ mod tests {
                 for max in 0..total + 4 {
                     let expected = previous(&prior, &history, max).ok();
                     let actual =
-                        select_history(&prior, &history, max, &mut Vec::new(), 0, |_| false).ok();
+                        select_history(&prior, &history, max, &mut Vec::new(), 0, |_| false)
+                            .ok()
+                            .map(|(selected, _)| selected);
                     assert_eq!(
                         actual, expected,
                         "prior {prior_len}, exchanges {exchanges}, max {max}"

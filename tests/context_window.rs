@@ -1273,3 +1273,108 @@ async fn unmeasured_multi_run_conversation_compacts_before_output_room_falls_bel
         "unmeasured conversation should have compacted before starving output_room"
     );
 }
+
+#[tokio::test]
+async fn output_room_after_compaction_uses_actual_derived_context_not_policy_cap() {
+    struct DerivedPolicy(Vec<Value>);
+    #[async_trait]
+    impl ContextPolicy for DerivedPolicy {
+        fn binding(&self) -> Value {
+            json!("derived-room-v1")
+        }
+        async fn prepare(&self, _: ContextRequest<'_>, _: CancellationToken) -> Result<Vec<Value>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let window = ContextWindow::new(32_768);
+    let max_derived_bytes = 32_768;
+    let summary = format!(
+        "## Goal\nRead pages.\n\n## Progress\n{}",
+        "Summarized page detail. ".repeat(440)
+    );
+    let model = Script::new(move |request, n| {
+        Ok(match n {
+            1 => ModelResponse::tools(vec![ToolCall {
+                id: "read-1".into(),
+                name: "read".into(),
+                arguments: json!(9_000),
+            }])
+            .with_usage(TokenUsage::new(18_000, 90)),
+            2 => ModelResponse::tools(vec![ToolCall {
+                id: "read-2".into(),
+                name: "read".into(),
+                arguments: json!(15_000),
+            }])
+            .with_usage(TokenUsage::new(25_000, 110)),
+            _ if asks_for_summary(request) => ModelResponse::final_output(json!(summary))
+                .with_usage(TokenUsage::new(16_000, 1_400)),
+            _ => answer().with_usage(TokenUsage::new(12_000, 150)),
+        })
+    });
+    let agent = builder(model.clone())
+        .instructions("i".repeat(8_000))
+        .context_policy(
+            Arc::new(DerivedPolicy(vec![json!({"note": "small"})])),
+            max_derived_bytes,
+        )
+        .context_window(window.clone())
+        .limits(
+            Limits::default()
+                .with_max_context_bytes(131_072)
+                .with_max_tokens(1_000_000),
+        )
+        .build()
+        .unwrap();
+    assert_eq!(
+        agent.binding()["context_policy"]["max_bytes"],
+        json!(max_derived_bytes)
+    );
+    let mut state = agent
+        .new_run("derived-room", json!("Read the pages"), &[], None)
+        .unwrap();
+    drive(&agent, &mut state).await;
+    assert!(matches!(
+        state.phase,
+        Phase::Settled(Settlement::Completed(_))
+    ));
+
+    let requests = model.requests();
+    let summary_idx = requests
+        .iter()
+        .position(asks_for_summary)
+        .expect("compaction summary request");
+    let after_summary = &requests[summary_idx + 1];
+    assert!(matches!(
+        after_summary.history.first(),
+        Some(HistoryEntry::Compaction { .. })
+    ));
+    assert!(
+        after_summary.remaining_tokens >= window.reserve_tokens,
+        "post-compaction turn starved by unused derived cap: remaining_tokens={} < reserve={}",
+        after_summary.remaining_tokens,
+        window.reserve_tokens
+    );
+
+    // Fitted large derived context still tightens output_room.
+    let large_model = Script::new(|_, _| Ok(answer()));
+    let large_agent = builder(large_model.clone())
+        .instructions("i".repeat(8_000))
+        .context_policy(
+            Arc::new(DerivedPolicy(vec![json!({"blob": "d".repeat(30_000)})])),
+            max_derived_bytes,
+        )
+        .context_window(window.clone())
+        .limits(
+            Limits::default()
+                .with_max_context_bytes(131_072)
+                .with_max_tokens(1_000_000),
+        )
+        .build()
+        .unwrap();
+    let mut large_state = large_agent
+        .new_run("large-derived", json!("u".repeat(20_000)), &[], None)
+        .unwrap();
+    drive(&large_agent, &mut large_state).await;
+    assert!(large_model.requests()[0].remaining_tokens < window.reserve_tokens);
+}

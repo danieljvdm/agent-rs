@@ -243,12 +243,39 @@ pub(crate) struct Estimate {
     pub uncertain: u64,
     /// The density the estimate used, for sizing what a compaction keeps and sends.
     pub density: Density,
+    /// Encoded bytes counted when no exchange anchored the prompt.
+    unanchored_bytes: Option<usize>,
 }
 impl Estimate {
+    pub(crate) fn new(tokens: u64, uncertain: u64, density: Density) -> Self {
+        Self {
+            tokens,
+            uncertain,
+            density,
+            unanchored_bytes: None,
+        }
+    }
     /// Prompt tokens with a half-again margin on the byte-estimated part, matching what
     /// [`ContextWindow::output_room`] reserves against the window.
     pub(crate) fn conservative(self) -> u64 {
         self.tokens.saturating_add(self.uncertain / 2)
+    }
+    /// Drops unused derived-context cap bytes from an unanchored byte estimate, keeping
+    /// usage-anchored estimates aligned with pre-turn compaction planning.
+    pub(crate) fn without_unused_derived(self, unused_bytes: usize) -> Self {
+        match self.unanchored_bytes {
+            Some(bytes) if unused_bytes > 0 => {
+                let bytes = bytes.saturating_sub(unused_bytes);
+                let tokens = self.density.tokens(bytes);
+                Self {
+                    tokens,
+                    uncertain: tokens,
+                    density: self.density,
+                    unanchored_bytes: Some(bytes),
+                }
+            }
+            _ => self,
+        }
     }
 }
 
@@ -312,14 +339,17 @@ pub(crate) fn estimate(
                 tokens: (usage.input.saturating_add(usage.output)).saturating_add(uncertain),
                 uncertain,
                 density,
+                unanchored_bytes: None,
             }
         }
         None => {
-            let tokens = Density::DEFAULT.tokens(before + since);
+            let bytes = before + since;
+            let tokens = Density::DEFAULT.tokens(bytes);
             Estimate {
                 tokens,
                 uncertain: tokens,
                 density: Density::DEFAULT,
+                unanchored_bytes: Some(bytes),
             }
         }
     }
