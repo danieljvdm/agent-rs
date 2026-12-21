@@ -34,8 +34,8 @@
 //! byte for byte; discovery reads the stored `wake_at` and `recover` columns, never JSON.
 use crate::store;
 use crate::types::{
-    STATE_VERSION, check_entry_depth, check_json_depth, check_operation_depth, check_phase_depth,
-    check_response_depth,
+    MAX_COMPAT_JSON_DEPTH, STATE_VERSION, check_json_depth_limit, check_persisted_entry_depth,
+    check_persisted_operation_depth, check_persisted_phase_depth, check_persisted_response_depth,
 };
 use crate::{
     Agent, AttachedChild, Checkpoint, CheckpointPosition, DurableStore, Error, ErrorDetail,
@@ -207,6 +207,30 @@ impl ConnectionTask {
     fn new(handle: JoinHandle<std::result::Result<(), tokio_postgres::Error>>) -> Self {
         Self(Some(handle))
     }
+    /// Awaits the connection task by mutable reference up to `deadline`, clearing the handle on
+    /// completion so it is never polled again, or aborting and joining it once on timeout so it
+    /// is never detached while potentially holding the session advisory lock.
+    async fn finish_within(
+        &mut self,
+        deadline: Duration,
+    ) -> std::result::Result<
+        std::result::Result<std::result::Result<(), tokio_postgres::Error>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    > {
+        let Some(handle) = self.0.as_mut() else {
+            return Ok(Ok(Ok(())));
+        };
+        match timeout(deadline, handle).await {
+            Ok(ended) => {
+                self.0 = None;
+                Ok(ended)
+            }
+            Err(elapsed) => {
+                self.abort_and_join().await;
+                Err(elapsed)
+            }
+        }
+    }
     async fn abort_and_join(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
@@ -317,15 +341,15 @@ impl Delta {
         history_from: usize,
         wake_now: bool,
     ) -> Result<Self> {
-        check_phase_depth(&state.phase).map_err(Error::input)?;
+        check_persisted_phase_depth(&state.phase).map_err(Error::input)?;
         if let Some(response) = &state.pending_response {
-            check_response_depth(response).map_err(Error::input)?;
+            check_persisted_response_depth(response).map_err(Error::input)?;
         }
         for op in &state.operations {
-            check_operation_depth(op).map_err(Error::input)?;
+            check_persisted_operation_depth(op).map_err(Error::input)?;
         }
         for entry in &state.history[history_from..] {
-            check_entry_depth(entry).map_err(Error::input)?;
+            check_persisted_entry_depth(entry).map_err(Error::input)?;
         }
         Ok(Self {
             id: state.id.to_string(),
@@ -405,15 +429,15 @@ impl Children {
                 .map(|(_, len)| len)
                 .filter(|len| *len <= child.history.len())
                 .unwrap_or(0);
-            check_phase_depth(&child.phase).map_err(Error::input)?;
+            check_persisted_phase_depth(&child.phase).map_err(Error::input)?;
             if let Some(response) = &child.pending_response {
-                check_response_depth(response).map_err(Error::input)?;
+                check_persisted_response_depth(response).map_err(Error::input)?;
             }
             for op in &child.operations {
-                check_operation_depth(op).map_err(Error::input)?;
+                check_persisted_operation_depth(op).map_err(Error::input)?;
             }
             for entry in &child.history[from..] {
-                check_entry_depth(entry).map_err(Error::input)?;
+                check_persisted_entry_depth(entry).map_err(Error::input)?;
             }
             let position = int(out.ids.len() as u64 + 1)?;
             out.ids.push(child.id.to_string());
@@ -426,8 +450,10 @@ impl Children {
             out.history_froms.push(int(from as u64)?);
             let whole = known.is_none();
             if whole {
-                check_json_depth(&child.binding).map_err(Error::input)?;
-                check_json_depth(&child.input).map_err(Error::input)?;
+                check_json_depth_limit(&child.binding, MAX_COMPAT_JSON_DEPTH)
+                    .map_err(Error::input)?;
+                check_json_depth_limit(&child.input, MAX_COMPAT_JSON_DEPTH)
+                    .map_err(Error::input)?;
             }
             out.agent_ids.push(whole.then(|| child.agent_id.clone()));
             out.bindings
@@ -1317,10 +1343,7 @@ async fn work(
             )
             .await;
             drop(database);
-            let ended = match connection.0.take() {
-                Some(handle) => timeout(deadline, handle).await,
-                None => Ok(Ok(Ok(()))),
-            };
+            let ended = connection.finish_within(deadline).await;
             match (unlocked, ended) {
                 (Ok(Ok(_)), Ok(Ok(Ok(())))) => Ok(()),
                 (Err(_), _) | (_, Err(_)) => Err(Error::storage("PostgreSQL close timed out")),
@@ -2060,5 +2083,45 @@ mod tests {
         ] {
             assert!(!valid_schema(invalid), "{invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn connection_task_timeout_aborts_and_joins_parked_connection() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let handle = tokio::spawn(async move {
+            let _flag = flag;
+            std::future::pending::<std::result::Result<(), tokio_postgres::Error>>().await
+        });
+        let mut task = ConnectionTask::new(handle);
+        assert!(task.finish_within(Duration::from_millis(10)).await.is_err());
+        assert!(task.0.is_none());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "timed-out connection task must be aborted and joined, not detached"
+        );
+        // Subsequent abort/drop after timeout or completion must never double-poll.
+        task.abort_and_join().await;
+    }
+
+    #[tokio::test]
+    async fn connection_task_completion_clears_handle_without_double_poll() {
+        let handle = tokio::spawn(async { Ok(()) });
+        let mut task = ConnectionTask::new(handle);
+        assert!(matches!(
+            task.finish_within(Duration::from_secs(1)).await,
+            Ok(Ok(Ok(())))
+        ));
+        assert!(task.0.is_none());
+        task.abort_and_join().await;
     }
 }

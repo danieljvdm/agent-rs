@@ -2,7 +2,7 @@ use crate::compaction::{self, ContextWindow};
 use crate::context::{PriorContext, assemble, encoded_len, pins, suffix_start};
 use crate::steering::Boundary;
 use crate::types::{
-    STATE_VERSION, check_entry_depth, check_json_depth, check_response_depth, now_ms,
+    STATE_VERSION, check_json_depth, check_persisted_entry_depth, check_response_depth, now_ms,
 };
 use crate::{
     AllowAll, Authorizer, ContextPolicy, Error, ErrorDetail, Execution, HistoryEntry, Limits,
@@ -218,7 +218,7 @@ impl<I, O> Agent<I, O> {
                 prior.into_entries()
             };
         for entry in &prior_context {
-            check_entry_depth(entry).map_err(Error::input)?;
+            check_persisted_entry_depth(entry).map_err(Error::input)?;
         }
         Ok(self.accepted(accepted, prior_context, expires_at_ms))
     }
@@ -238,9 +238,9 @@ impl<I, O> Agent<I, O> {
     /// agent's [`prior_context`](Self::prior_context). Otherwise as [`new_run`](Self::new_run),
     /// except that a newest entry `prior` refused is left out without an error.
     ///
-    /// Fails with [`Error::Input`] if `input` or any prior context entry nests JSON containers
-    /// deeper than 64 levels, ensuring persisted envelopes stay within `serde_json`'s recursion
-    /// limit.
+    /// Fails with [`Error::Input`] if `input` nests JSON containers deeper than 64 levels, or if
+    /// a retained prior-context entry would exceed `serde_json`'s deserializable envelope depth
+    /// (112 value levels).
     pub fn new_run_from(
         &self,
         conversation_id: impl Into<String>,
@@ -251,7 +251,7 @@ impl<I, O> Agent<I, O> {
         let accepted = self.check_acceptance(conversation_id.into(), input)?;
         let prior_context = prior.into_entries();
         for entry in &prior_context {
-            check_entry_depth(entry).map_err(Error::input)?;
+            check_persisted_entry_depth(entry).map_err(Error::input)?;
         }
         Ok(self.accepted(accepted, prior_context, expires_at_ms))
     }

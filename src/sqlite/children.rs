@@ -12,8 +12,8 @@ use super::{
     upsert_operations,
 };
 use crate::types::{
-    STATE_VERSION, check_entry_depth, check_json_depth, check_operation_depth, check_phase_depth,
-    check_response_depth,
+    MAX_COMPAT_JSON_DEPTH, STATE_VERSION, check_json_depth_limit, check_persisted_entry_depth,
+    check_persisted_operation_depth, check_persisted_phase_depth, check_persisted_response_depth,
 };
 use crate::{AttachedChild, Error, ParentRun, Result, RunId, RunState};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -77,21 +77,23 @@ pub(super) fn changed(
             .map(|(_, len)| len)
             .filter(|len| *len <= child.history.len())
             .unwrap_or(0);
-        check_phase_depth(&child.phase).map_err(Error::input)?;
+        check_persisted_phase_depth(&child.phase).map_err(Error::input)?;
         if let Some(response) = &child.pending_response {
-            check_response_depth(response).map_err(Error::input)?;
+            check_persisted_response_depth(response).map_err(Error::input)?;
         }
         for op in &child.operations {
-            check_operation_depth(op).map_err(Error::input)?;
+            check_persisted_operation_depth(op).map_err(Error::input)?;
         }
         for entry in &child.history[history_from..] {
-            check_entry_depth(entry).map_err(Error::input)?;
+            check_persisted_entry_depth(entry).map_err(Error::input)?;
         }
         let acceptance = match known {
             Some(_) => None,
             None => {
-                check_json_depth(&child.binding).map_err(Error::input)?;
-                check_json_depth(&child.input).map_err(Error::input)?;
+                check_json_depth_limit(&child.binding, MAX_COMPAT_JSON_DEPTH)
+                    .map_err(Error::input)?;
+                check_json_depth_limit(&child.input, MAX_COMPAT_JSON_DEPTH)
+                    .map_err(Error::input)?;
                 Some(Acceptance {
                     conversation: child.conversation_id.clone(),
                     agent_id: child.agent_id.clone(),

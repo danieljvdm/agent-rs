@@ -478,10 +478,16 @@ impl GoogleCalendar {
     /// The reminders this scope created, observed from the provider independently of what the
     /// model reported. Only events carrying this scope's private marker are returned, each
     /// checked for one-time reminder shape and consistency between `summary` and its recorded
-    /// private title marker (when present). This verifies provider-stored metadata only; use
-    /// [`reconcile`](Self::reconcile) to verify an event against an independently recorded
-    /// approved [`Operation`]. Fails with [`Error::Tool`] rather than returning a partial or
-    /// inconsistent list.
+    /// private title marker (`agentRsTitle`, when present).
+    ///
+    /// This verifies provider-stored metadata only; use [`reconcile`](Self::reconcile) to verify
+    /// an event against an independently recorded approved [`Operation`]. The listing is
+    /// intentionally fail-closed: if any event's `summary` was edited after creation so it no
+    /// longer matches `agentRsTitle`, or violates reminder shape, `reminders` returns
+    /// [`Error::Tool`] rather than returning a partial or silently edited list. Legacy `0.2.4`
+    /// events without `agentRsTitle` remain readable and reconcilable; note that rolling back to
+    /// `0.2.4` after creating reminders with `agentRsTitle` will cause `0.2.4` to reject those
+    /// newer events because it expects the older 4-key private metadata map.
     pub async fn reminders(&self, cancel: &CancellationToken) -> Result<Vec<ReminderReceipt>> {
         let filter = format!("agentRsScope={}", self.scope_id);
         let events = self

@@ -586,6 +586,9 @@ async fn edited_reminder_summary_is_rejected_and_legacy_events_still_reconcile()
             .unwrap()
             .remove("agentRsTitle");
     }
+    let legacy_listed = client.reminders(&cancel).await.unwrap();
+    assert_eq!(legacy_listed.len(), 1);
+    assert_eq!(legacy_listed[0].title, args()["title"]);
     let result = client
         .reconcile(&uncertain(&client), &cancel)
         .await
@@ -593,4 +596,15 @@ async fn edited_reminder_summary_is_rejected_and_legacy_events_still_reconcile()
         .expect("expected reconciled reminder");
     assert!(!result.is_error);
     assert_eq!(result.value["event_id"], receipt["event_id"]);
+    // A legacy event without agentRsTitle whose summary was edited is still rejected by reconcile
+    // because reconcile compares against the independently approved Operation.
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let event = state.reminders.values_mut().next().unwrap();
+        event["summary"] = json!("Edited legacy title");
+    }
+    assert!(matches!(
+        client.reconcile(&uncertain(&client), &cancel).await,
+        Err(Error::Tool(_))
+    ));
 }
