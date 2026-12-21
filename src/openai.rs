@@ -266,7 +266,7 @@ const COMPACTION_NOTICE: &str = "The conversation before this point was compacte
 /// The agent's output schema inside the `{"value": O}` envelope both APIs answer with.
 fn output_schema(schema: Arc<Value>) -> Value {
     let mut schema = Arc::unwrap_or_clone(schema);
-    rebase_schema(&mut schema, "/properties/value", true);
+    crate::types::rebase_schema(&mut schema, "/properties/value", false);
     json!({"type":"object", "properties":{"value":schema}, "required":["value"], "additionalProperties":false})
 }
 
@@ -284,80 +284,6 @@ fn output_value(provider: Provider, text: &str) -> Result<Value> {
     object
         .remove("value")
         .ok_or_else(|| provider.error("missing output value"))
-}
-
-// Local schema references are relative to the original schema root, now under `prefix`. Walk
-// schema positions only so property names (such as a property literally named `"$schema"`),
-// data keywords (`const`, `enum`, `default`, `examples`), and nested `$id` resource roots stay
-// intact.
-fn rebase_schema(schema: &mut Value, prefix: &str, root: bool) {
-    let Some(fields) = schema.as_object_mut() else {
-        return;
-    };
-    if root {
-        fields.remove("$schema");
-    } else if fields.contains_key("$id") {
-        // A nested `$id` introduces a new resource root; its local refs are relative to it.
-        return;
-    }
-    if let Some(Value::String(reference)) = fields.get_mut("$ref")
-        && (reference == "#" || reference.starts_with("#/"))
-    {
-        reference.insert_str(1, prefix);
-    }
-    for key in [
-        "not",
-        "if",
-        "then",
-        "else",
-        "additionalProperties",
-        "additionalItems",
-        "contains",
-        "propertyNames",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "contentSchema",
-    ] {
-        if let Some(child) = fields.get_mut(key) {
-            rebase_schema(child, prefix, false);
-        }
-    }
-    if let Some(items) = fields.get_mut("items") {
-        match items {
-            Value::Object(_) => rebase_schema(items, prefix, false),
-            Value::Array(list) => list
-                .iter_mut()
-                .for_each(|child| rebase_schema(child, prefix, false)),
-            _ => {}
-        }
-    }
-    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
-        if let Some(Value::Array(list)) = fields.get_mut(key) {
-            for child in list {
-                rebase_schema(child, prefix, false);
-            }
-        }
-    }
-    for key in [
-        "properties",
-        "patternProperties",
-        "$defs",
-        "definitions",
-        "dependentSchemas",
-    ] {
-        if let Some(Value::Object(map)) = fields.get_mut(key) {
-            for child in map.values_mut() {
-                rebase_schema(child, prefix, false);
-            }
-        }
-    }
-    if let Some(Value::Object(map)) = fields.get_mut("dependencies") {
-        for child in map.values_mut() {
-            if child.is_object() {
-                rebase_schema(child, prefix, false);
-            }
-        }
-    }
 }
 
 #[derive(Deserialize)]

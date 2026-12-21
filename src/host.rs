@@ -459,22 +459,12 @@ async fn schedule<S: DurableStore + ?Sized + 'static>(
             _ = notify.notified() => (),
             _ = tick.tick() => (),
             joined = tasks.join_next(), if !tasks.is_empty() => {
-                match joined {
-                    Some(Ok((id, position, result))) => {
-                        running.lock().expect("running map lock").remove(&id);
-                        if let Err(error) = result
-                            && error.needs_retry()
-                            && let Some(position) = position
-                            && let Err(error) = store.record_error(id, position, error.to_string()).await
-                        {
-                            scheduler_error = Some(error); shutdown.cancel(); break;
-                        }
-                    },
-                    Some(Err(error)) => {
-                        scheduler_error = Some(Error::Storage(ErrorDetail::caused_by("execution task panicked", error)));
-                        shutdown.cancel(); break;
-                    },
-                    None => (),
+                if let Some(joined) = joined
+                    && let Some(error) = finish_task(store.as_ref(), &running, joined).await
+                {
+                    scheduler_error.get_or_insert(error);
+                    shutdown.cancel();
+                    break;
                 }
             }
         }
@@ -482,28 +472,42 @@ async fn schedule<S: DurableStore + ?Sized + 'static>(
     // The same stop token reaches every operation. Join rather than abort: engine cleanup
     // runs before its future returns. Uncommitted intent is recovered at the next startup.
     while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok((id, position, result)) => {
-                running.lock().expect("running map lock").remove(&id);
-                if let Err(error) = result
-                    && error.needs_retry()
-                    && let Some(position) = position
-                    && let Err(record_error) =
-                        store.record_error(id, position, error.to_string()).await
-                {
-                    scheduler_error.get_or_insert(record_error);
-                }
-            }
-            Err(error) => {
-                scheduler_error.get_or_insert_with(|| {
-                    Error::Storage(ErrorDetail::caused_by("execution task panicked", error))
-                });
-            }
+        if let Some(error) = finish_task(store.as_ref(), &running, joined).await {
+            scheduler_error.get_or_insert(error);
         }
     }
     running.lock().expect("running map lock").clear();
     match scheduler_error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// Completes one joined run task on both the active and draining paths, recording retryable
+/// errors and returning any fatal scheduler failure.
+async fn finish_task<S: DurableStore + ?Sized>(
+    store: &S,
+    running: &Mutex<HashMap<RunId, CancellationToken>>,
+    joined: std::result::Result<
+        (RunId, Option<CheckpointPosition>, Result<()>),
+        tokio::task::JoinError,
+    >,
+) -> Option<Error> {
+    match joined {
+        Ok((id, position, result)) => {
+            running.lock().expect("running map lock").remove(&id);
+            if let Err(error) = result
+                && error.needs_retry()
+                && let Some(position) = position
+                && let Err(record_error) = store.record_error(id, position, error.to_string()).await
+            {
+                return Some(record_error);
+            }
+            None
+        }
+        Err(error) => Some(Error::Storage(ErrorDetail::caused_by(
+            "execution task panicked",
+            error,
+        ))),
     }
 }

@@ -753,85 +753,11 @@ fn result_schema(declared: Option<&serde_json::Map<String, Value>>) -> Value {
     });
     if let Some(declared) = declared {
         let mut declared = Value::Object(declared.clone());
-        rebase_schema(&mut declared, "/properties/structuredContent", true);
+        crate::types::rebase_schema(&mut declared, "/properties/structuredContent", true);
         schema["properties"]["structuredContent"] = declared;
         schema["required"] = json!(["content", "structuredContent"]);
     }
     schema
-}
-
-/// Points every local `$ref` in schema positions of `schema` at `prefix`, removing root `$schema`
-/// and `$id` while leaving property names, data keywords (`const`, `enum`, `default`, `examples`),
-/// and nested `$id` resource roots untouched.
-fn rebase_schema(schema: &mut Value, prefix: &str, root: bool) {
-    let Some(object) = schema.as_object_mut() else {
-        return;
-    };
-    if root {
-        object.remove("$schema");
-        object.remove("$id");
-    } else if object.contains_key("$id") {
-        // A nested `$id` introduces a new resource root; its local refs are relative to it.
-        return;
-    }
-    if let Some(Value::String(reference)) = object.get_mut("$ref")
-        && (reference == "#" || reference.starts_with("#/"))
-    {
-        reference.insert_str(1, prefix);
-    }
-    for key in [
-        "not",
-        "if",
-        "then",
-        "else",
-        "additionalProperties",
-        "additionalItems",
-        "contains",
-        "propertyNames",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "contentSchema",
-    ] {
-        if let Some(child) = object.get_mut(key) {
-            rebase_schema(child, prefix, false);
-        }
-    }
-    if let Some(items) = object.get_mut("items") {
-        match items {
-            Value::Object(_) => rebase_schema(items, prefix, false),
-            Value::Array(list) => list
-                .iter_mut()
-                .for_each(|child| rebase_schema(child, prefix, false)),
-            _ => {}
-        }
-    }
-    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
-        if let Some(Value::Array(list)) = object.get_mut(key) {
-            for child in list {
-                rebase_schema(child, prefix, false);
-            }
-        }
-    }
-    for key in [
-        "properties",
-        "patternProperties",
-        "$defs",
-        "definitions",
-        "dependentSchemas",
-    ] {
-        if let Some(Value::Object(map)) = object.get_mut(key) {
-            for child in map.values_mut() {
-                rebase_schema(child, prefix, false);
-            }
-        }
-    }
-    if let Some(Value::Object(map)) = object.get_mut("dependencies") {
-        for child in map.values_mut() {
-            if child.is_object() {
-                rebase_schema(child, prefix, false);
-            }
-        }
-    }
 }
 
 fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {

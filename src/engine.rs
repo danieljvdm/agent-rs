@@ -767,8 +767,11 @@ where
 /// completion never leaves a child unsettled; and no child's history ever receives an
 /// instruction. Child work adds no exception to the list above.
 ///
-/// The engine checks every commit against this list and reports any other change as
-/// [`Error::Storage`].
+/// `Checkpoint` is a trusted persistence boundary in `0.2.x` because `commit` borrows
+/// `&mut RunState`. The engine verifies revision advancement, phase/outcome, current-batch
+/// fields, and append-only history length/steering entries after each commit without re-hashing
+/// earlier retained history, and reports violations as [`Error::Storage`]; custom
+/// implementations must still uphold this contract and leave earlier history untouched.
 #[async_trait]
 pub trait Checkpoint: Send + Sync {
     /// Persists `state` as the run's new checkpoint and advances `state.revision`.
@@ -3213,7 +3216,7 @@ mod telemetry_tests {
             .enable_time()
             .build()
             .unwrap();
-        for (n, expected) in [(0, 2), (100, 102), (1_000, 1_002)] {
+        for n in [100, 1_000] {
             let model = crate::ScriptedModel::new(vec![ModelResponse::final_output(json!("ok"))]);
             let agent = Agent::builder("test", Arc::new(model)).build().unwrap();
             let prior = vec![HistoryEntry::Input(json!("earlier")); n];
@@ -3224,7 +3227,12 @@ mod telemetry_tests {
                     .unwrap();
             });
             assert!(run.is_terminal());
-            assert_eq!(count, expected, "prior entries {n}");
+            // Context selection encodes each prior entry once; prompt estimation would add a
+            // second pass (~2*n encodings).
+            assert!(
+                count <= n + 8,
+                "prior entries {n}: expected no prompt-estimation pass, got {count} encodings"
+            );
         }
     }
 

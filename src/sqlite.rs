@@ -22,8 +22,8 @@ mod children;
 use crate::steering::Boundary;
 use crate::store;
 use crate::types::{
-    STATE_VERSION, classify_entry_depth, classify_operation_depth, classify_progress_depth,
-    verify_persisted_envelope,
+    STATE_VERSION, classify_progress_depth, encode_checked, encode_checked_entry,
+    encode_checked_operation,
 };
 use crate::{
     Agent, Checkpoint, CheckpointPosition, DurableStore, Error, HistoryEntry, HostSlot,
@@ -35,16 +35,16 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     thread,
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 mod automation;
 #[cfg(feature = "memory")]
@@ -128,83 +128,44 @@ struct QueuedJob {
     job: Job,
     _permit: OwnedSemaphorePermit,
 }
-struct JobQueue {
-    jobs: VecDeque<QueuedJob>,
-    closed: bool,
-}
+/// Bounded job queue for the SQLite worker: each accepted job holds one semaphore permit
+/// (bounding queued plus executing work to `capacity`) and is sent synchronously through the
+/// sole mutex-guarded unbounded sender. No sender clone is held across an `.await`, and the
+/// worker holds only the receiver plus [`CloseSlotsOnDrop`].
 struct Queue {
     slots: Arc<Semaphore>,
-    state: Mutex<JobQueue>,
-    wake: Condvar,
+    sender: Mutex<Option<mpsc::UnboundedSender<QueuedJob>>>,
+}
+struct CloseSlotsOnDrop(Arc<Semaphore>);
+impl Drop for CloseSlotsOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 impl Queue {
-    fn new(capacity: usize) -> Self {
-        Self {
-            slots: Arc::new(Semaphore::new(capacity)),
-            state: Mutex::new(JobQueue {
-                jobs: VecDeque::with_capacity(capacity),
-                closed: false,
-            }),
-            wake: Condvar::new(),
-        }
+    fn new(capacity: usize) -> (Self, mpsc::UnboundedReceiver<QueuedJob>, CloseSlotsOnDrop) {
+        let slots = Arc::new(Semaphore::new(capacity));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker_slots = CloseSlotsOnDrop(slots.clone());
+        (
+            Self {
+                slots,
+                sender: Mutex::new(Some(tx)),
+            },
+            rx,
+            worker_slots,
+        )
     }
-    /// Rejects new callers immediately and lets the worker drain accepted jobs and exit,
-    /// independent of any caller future parked on a reply or waiting for queue capacity.
+    /// Rejects new callers immediately and drops the sole sender so the worker drains accepted
+    /// jobs and exits, independent of parked reply waiters or semaphore waiters.
     fn close(&self) {
         self.slots.close();
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.closed = true;
-        self.wake.notify_all();
-    }
-    /// Runs when the worker exits (normally after draining, or abnormally via panic): closes
-    /// the semaphore and queue, and drops any remaining queued jobs outside the lock so their
-    /// reply senders wake callers with an error and their permits are released.
-    fn abort(&self) {
-        self.slots.close();
-        let drained = {
-            let mut state = match self.state.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state.closed = true;
-            self.wake.notify_all();
-            std::mem::take(&mut state.jobs)
-        };
-        drop(drained);
-    }
-    fn pop(&self) -> Option<QueuedJob> {
-        let mut state = self.state.lock().ok()?;
-        loop {
-            if let Some(item) = state.jobs.pop_front() {
-                return Some(item);
-            }
-            if state.closed {
-                return None;
-            }
-            state = self.wake.wait(state).ok()?;
-        }
-    }
-}
-struct WorkerExitGuard {
-    queue: Arc<Queue>,
-}
-impl Drop for WorkerExitGuard {
-    fn drop(&mut self) {
-        self.queue.abort();
-    }
-}
-struct OpenGuard {
-    queue: Arc<Queue>,
-    disarmed: bool,
-}
-impl Drop for OpenGuard {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            self.queue.close();
-        }
+        let tx = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(tx);
     }
 }
 enum CloseState {
@@ -214,7 +175,7 @@ enum CloseState {
 }
 /// Keep this store alive until all hosts using it have shut down. `close` joins its worker.
 pub struct SqliteStore {
-    queue: Arc<Queue>,
+    queue: Queue,
     close_state: AsyncMutex<CloseState>,
     counters: Arc<Counters>,
     slot: HostSlot,
@@ -298,33 +259,23 @@ impl Delta {
         wake_now: bool,
         steering: Boundary,
     ) -> Result<Self> {
-        let progress_depth = classify_progress_depth(
-            &state.phase,
-            state.pending_response.as_ref(),
-            &state.operations,
+        let progress = encode_checked::<Progress>(
+            &ProgressRef::of(state),
+            classify_progress_depth(
+                &state.phase,
+                state.pending_response.as_ref(),
+                &state.operations,
+            )?,
         )?;
-        let progress = encode(&ProgressRef::of(state))?;
-        if progress_depth.needs_verify() {
-            verify_persisted_envelope::<Progress>(&progress)?;
-        }
-        let mut history = Vec::with_capacity(state.history.len().saturating_sub(history_from));
-        for entry in &state.history[history_from..] {
-            let depth = classify_entry_depth(entry)?;
-            let encoded = encode(entry)?;
-            if depth.needs_verify() {
-                verify_persisted_envelope::<HistoryEntry>(&encoded)?;
-            }
-            history.push(encoded);
-        }
-        let mut operations = Vec::with_capacity(state.operations.len());
-        for op in &state.operations {
-            let depth = classify_operation_depth(op)?;
-            let encoded = encode(op)?;
-            if depth.needs_verify() {
-                verify_persisted_envelope::<Operation>(&encoded)?;
-            }
-            operations.push((op.call.id.clone(), encoded));
-        }
+        let history = state.history[history_from..]
+            .iter()
+            .map(encode_checked_entry)
+            .collect::<Result<Vec<_>>>()?;
+        let operations = state
+            .operations
+            .iter()
+            .map(|op| Ok((op.call.id.clone(), encode_checked_operation(op)?)))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             id: state.id.to_string(),
             conversation: state.conversation_id.clone(),
@@ -1068,21 +1019,20 @@ impl SqliteStore {
         let path: PathBuf = path.as_ref().to_owned();
         let counters = Arc::new(Counters::default());
         let worker_counters = counters.clone();
-        let queue = Arc::new(Queue::new(64));
-        let worker_queue = queue.clone();
+        let (queue, mut rx, worker_slots) = Queue::new(64);
         let (ready_tx, ready_rx) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("agent-rs-sqlite".into())
             .spawn(move || {
-                let _exit_guard = WorkerExitGuard {
-                    queue: worker_queue.clone(),
-                };
+                // On unwind, `database`, `rx` (and every queued job's reply/permit), and
+                // `_worker_slots` drop in order, freeing the lock and waking all callers.
+                let _worker_slots = worker_slots;
                 match Database::open(&path, &options, worker_counters) {
                     Ok(mut database) => {
                         if ready_tx.send(Ok(())).is_err() {
                             return;
                         }
-                        while let Some(item) = worker_queue.pop() {
+                        while let Some(item) = rx.blocking_recv() {
                             (item.job)(&mut database);
                         }
                     }
@@ -1092,33 +1042,26 @@ impl SqliteStore {
                 }
             })
             .map_err(Error::storage)?;
-        let mut open_guard = OpenGuard {
-            queue: queue.clone(),
-            disarmed: false,
-        };
+        // Dropping this future before returning a `SqliteStore` drops `queue` (the sole sender),
+        // which causes `rx.blocking_recv()` to exit even after `ready_tx.send(Ok(()))`.
         let ready = match ready_rx.await {
             Ok(ready) => ready,
             Err(error) => {
-                open_guard.disarmed = true;
                 queue.close();
                 let _ = thread.join();
                 return Err(Error::storage(error));
             }
         };
         match ready {
-            Ok(()) => {
-                open_guard.disarmed = true;
-                Ok(Self {
-                    queue,
-                    close_state: AsyncMutex::new(CloseState::Running(Some(thread))),
-                    counters,
-                    slot: HostSlot::default(),
-                    history_hints: Mutex::new(HashMap::new()),
-                    child_hints: Mutex::new(HashMap::new()),
-                })
-            }
+            Ok(()) => Ok(Self {
+                queue,
+                close_state: AsyncMutex::new(CloseState::Running(Some(thread))),
+                counters,
+                slot: HostSlot::default(),
+                history_hints: Mutex::new(HashMap::new()),
+                child_hints: Mutex::new(HashMap::new()),
+            }),
             Err(error) => {
-                open_guard.disarmed = true;
                 queue.close();
                 let _ = thread.join();
                 Err(error)
@@ -1140,20 +1083,23 @@ impl SqliteStore {
         let job: Job = Box::new(move |database| {
             let _ = tx.send(action(database));
         });
-        {
-            let mut state = self
+        let queued = QueuedJob {
+            job,
+            _permit: permit,
+        };
+        let rejected = {
+            let sender = self
                 .queue
-                .state
+                .sender
                 .lock()
                 .map_err(|_| Error::storage("SQLite worker lock poisoned"))?;
-            if state.closed {
-                return Err(Error::storage("store is closed"));
+            match sender.as_ref() {
+                Some(sender) => sender.send(queued).err().map(|err| err.0),
+                None => Some(queued),
             }
-            state.jobs.push_back(QueuedJob {
-                job,
-                _permit: permit,
-            });
-            self.queue.wake.notify_one();
+        };
+        if rejected.is_some() {
+            return Err(Error::storage("store is closed"));
         }
         rx.await.map_err(Error::storage)?
     }
@@ -1737,65 +1683,25 @@ mod tests {
     }
 
     /// If a job panics on the SQLite worker thread while `SqliteStore` stays alive, every
-    /// pending queued job, semaphore-blocked caller, and subsequent call fails promptly,
-    /// permits are released, and the process lock is freed.
+    /// pending queued job, capacity-blocked caller, and subsequent call fails promptly, and the
+    /// process lock is freed.
     #[tokio::test]
     async fn panicking_worker_job_fails_pending_and_subsequent_calls_and_releases_lock() {
         use std::time::Duration;
-
-        struct Gate {
-            state: Mutex<bool>,
-            wake: Condvar,
-        }
-        impl Gate {
-            fn new() -> Arc<Self> {
-                Arc::new(Self {
-                    state: Mutex::new(false),
-                    wake: Condvar::new(),
-                })
-            }
-            fn open(&self) {
-                if let Ok(mut opened) = self.state.lock() {
-                    *opened = true;
-                    self.wake.notify_all();
-                }
-            }
-            fn wait(&self, max: Duration) {
-                if let Ok(mut opened) = self.state.lock() {
-                    while !*opened {
-                        let Ok((guard, waited)) = self.wake.wait_timeout(opened, max) else {
-                            return;
-                        };
-                        opened = guard;
-                        if waited.timed_out() {
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        struct OpenOnDrop(Arc<Gate>);
-        impl Drop for OpenOnDrop {
-            fn drop(&mut self) {
-                self.0.open();
-            }
-        }
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("panic-worker.sqlite");
         let db = Arc::new(SqliteStore::open(&path).await.unwrap());
         let (entered_tx, entered_rx) = oneshot::channel();
-        let release_gate = Gate::new();
-        let _release_guard = OpenOnDrop(release_gate.clone());
-        let worker_release = release_gate.clone();
-        // Job 1 holds the worker so we can deterministically enqueue the panic job ahead of
-        // followers; `OpenOnDrop` ensures a test timeout/panic never strands the worker.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // Job 1 holds the worker so the panic job and followers enqueue deterministically;
+        // dropping `release_tx` on early exit wakes the worker promptly.
         let blocker = {
             let db = db.clone();
             tokio::spawn(async move {
                 db.call(move |_| {
                     let _ = entered_tx.send(());
-                    worker_release.wait(Duration::from_secs(5));
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
                     Ok(())
                 })
                 .await
@@ -1805,60 +1711,30 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Deterministically enqueue Job 2 (the panicking job) FIRST and verify it is in the
-        // queue before spawning any follower tasks.
-        let panicker = {
-            let db = db.clone();
-            tokio::spawn(async move {
-                db.call(|_| -> Result<()> { panic!("injected sqlite worker panic") })
-                    .await
-            })
-        };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if db.queue.state.lock().unwrap().jobs.len() == 1 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("panic job did not enqueue ahead of followers");
-        // Now fill the remaining 62 queue slots (64 capacity - 1 running - 1 panicker) plus 1
-        // extra caller actively awaiting a semaphore permit.
-        let mut queued = Vec::new();
-        for _ in 0..63 {
-            let db = db.clone();
-            queued.push(tokio::spawn(async move { db.call(|_| Ok(())).await }));
+        // First poll acquires a permit and synchronously enqueues the panicking job ahead of all
+        // followers before yielding on its reply channel.
+        let mut panicker =
+            Box::pin(db.call(|_| -> Result<()> { panic!("injected sqlite worker panic") }));
+        assert!(futures::poll!(panicker.as_mut()).is_pending());
+        // Saturate the remaining queue slots plus extra callers blocked on queue capacity.
+        let mut followers = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let mut call = Box::pin(db.call(|_| Ok(())));
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            followers.push(call);
         }
-        // Wait until all 62 queued follower jobs are in the queue and at least 1 caller is
-        // blocked on the semaphore (0 available permits).
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if db.queue.slots.available_permits() == 0
-                    && db.queue.state.lock().unwrap().jobs.len() == 63
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("followers did not saturate queue");
-        // Release Job 1 so Job 2 panics on the worker thread.
-        release_gate.open();
+        // Release Job 1 so the panic job executes and unwinds the worker thread.
+        drop(release_tx);
         tokio::time::timeout(Duration::from_secs(5), async {
             blocker.await.unwrap().unwrap();
-            assert!(matches!(panicker.await.unwrap(), Err(Error::Storage(_))));
-            for task in queued {
-                assert!(matches!(task.await.unwrap(), Err(Error::Storage(_))));
+            assert!(matches!(panicker.await, Err(Error::Storage(_))));
+            for call in followers {
+                assert!(matches!(call.await, Err(Error::Storage(_))));
             }
-            // Subsequent calls must also fail immediately without hanging.
             assert!(matches!(
                 db.status(RunId::new_v4()).await,
                 Err(Error::Storage(_))
             ));
-            // `close()` joins the panicked worker and reports the panic.
             let err = db.close().await.unwrap_err();
             assert!(err.to_string().contains("panicked"), "{err}");
         })
