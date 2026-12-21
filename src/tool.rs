@@ -182,9 +182,13 @@ where
     Fut: Future<Output = Result<ToolOutput<O>>> + Send + 'static,
 {
     spec.input_schema = serde_json::to_value(schema_for!(A)).expect("schema serialization");
+    let output_schema = schemars::generate::SchemaSettings::default()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<O>();
     Arc::new(TypedTool::<A, O, F> {
         spec,
-        output_schema: serde_json::to_value(schema_for!(O)).expect("schema serialization"),
+        output_schema: serde_json::to_value(output_schema).expect("schema serialization"),
         handler,
         marker: PhantomData,
     })

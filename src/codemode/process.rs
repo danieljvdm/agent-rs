@@ -173,6 +173,7 @@ impl ScriptRuntime for Subprocess {
         limits: &ScriptLimits,
         cancel: CancellationToken,
     ) -> Result<Box<dyn ScriptSession>> {
+        limits.validate()?;
         let mut session = ProcessSession::spawn(self, limits, cancel)?;
         let reply = session.request(&Request::Start {
             code: code.to_owned(),

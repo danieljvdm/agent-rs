@@ -1,7 +1,8 @@
 //! The interface between code mode and a script interpreter.
-use crate::Result;
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::num::NonZeroUsize;
 use tokio_util::sync::CancellationToken;
 
 /// A script interpreter that code mode runs scripts in, such as [`QuickJs`](super::QuickJs).
@@ -125,10 +126,17 @@ impl ScriptLimits {
         self.max_result_bytes = bytes;
         self
     }
+    /// Checks that the limits are usable by a runtime. Rejects zero memory because QuickJS
+    /// treats zero as unlimited rather than a zero-byte ceiling.
+    pub(crate) fn validate(&self) -> Result<NonZeroUsize> {
+        NonZeroUsize::new(self.max_memory_bytes)
+            .ok_or_else(|| Error::config("script memory limit must be positive"))
+    }
 }
 
-/// Log lines within a byte cap: once a line does not fit, it and every later line are dropped
-/// and counted, and the count is reported as a last line. For runtimes to share.
+/// Log lines within a byte cap: each entry charges at least one byte (so empty lines are
+/// bounded too). Once a line does not fit, it and every later line are dropped and counted,
+/// and the count is reported as a trailing line outside `max_bytes`. For runtimes to share.
 #[derive(Debug, Default)]
 pub struct Logs {
     max_bytes: usize,
@@ -137,7 +145,8 @@ pub struct Logs {
     dropped: usize,
 }
 impl Logs {
-    /// An empty log that keeps up to `max_bytes` bytes of lines.
+    /// An empty log that keeps up to `max_bytes` bytes of lines (charging at least one byte per
+    /// entry).
     pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
@@ -146,8 +155,9 @@ impl Logs {
     }
     /// Appends one line, or counts it as dropped.
     pub fn push(&mut self, line: String) {
-        if self.dropped == 0 && self.bytes.saturating_add(line.len()) <= self.max_bytes {
-            self.bytes += line.len();
+        let cost = line.len().max(1);
+        if self.dropped == 0 && self.bytes.saturating_add(cost) <= self.max_bytes {
+            self.bytes += cost;
             self.lines.push(line);
         } else {
             self.dropped += 1;

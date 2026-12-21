@@ -133,16 +133,21 @@ pub struct CalendarDay {
     pub meetings: Vec<Meeting>,
 }
 
-/// A reminder the provider holds, checked against what was approved. The result of
-/// `create_reminder`, of [`GoogleCalendar::reconcile`] and of [`GoogleCalendar::reminders`].
+/// A reminder the provider holds.
+///
+/// When returned by `create_reminder` or [`GoogleCalendar::reconcile`], the event was checked
+/// against the approved call arguments. When returned by [`GoogleCalendar::reminders`], it is a
+/// provider observation checked against the provider's own private metadata markers (not against
+/// an independent local approval store).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReminderReceipt {
     /// The provider's event ID, derived from the scope and the idempotency key.
     pub reminder_id: String,
-    /// The approved title.
+    /// The event's title (verified against the approved call for `create_reminder`/`reconcile`,
+    /// or against the provider's recorded metadata for `reminders`).
     pub title: String,
-    /// The approved time, as the call gave it.
+    /// The reminder time, as recorded when created.
     pub at: String,
     /// The idempotency key of the call that created it.
     pub idempotency_key: String,
@@ -469,10 +474,13 @@ impl GoogleCalendar {
         }))
     }
 
-    /// The reminders this scope created, read from the provider independently of what the
+    /// The reminders this scope created, observed from the provider independently of what the
     /// model reported. Only events carrying this scope's private marker are returned, each
-    /// checked as `create_reminder` checks its receipt. Fails with [`Error::Tool`] rather than
-    /// returning a partial or unchecked list.
+    /// checked for one-time reminder shape and consistency between `summary` and its recorded
+    /// private title marker (when present). This verifies provider-stored metadata only; use
+    /// [`reconcile`](Self::reconcile) to verify an event against an independently recorded
+    /// approved [`Operation`]. Fails with [`Error::Tool`] rather than returning a partial or
+    /// inconsistent list.
     pub async fn reminders(&self, cancel: &CancellationToken) -> Result<Vec<ReminderReceipt>> {
         let filter = format!("agentRsScope={}", self.scope_id);
         let events = self
@@ -487,8 +495,12 @@ impl GoogleCalendar {
         for event in events {
             let private = &event["extendedProperties"]["private"];
             let key = field(private, "agentRsKey")?;
+            let title = match private.get("agentRsTitle") {
+                Some(_) => field(private, "agentRsTitle")?,
+                None => field(&event, "summary")?,
+            };
             let args = CreateReminderArgs {
-                title: field(&event, "summary")?.into(),
+                title: title.into(),
                 at: field(private, "agentRsAt")?.into(),
             };
             receipts.push(self.match_receipt(&event, &args, key)?);
@@ -523,7 +535,7 @@ impl GoogleCalendar {
             "reminders": {"useDefault": false, "overrides": [{"method": "popup", "minutes": 0}]},
             "extendedProperties": {"private": {
                 "agentRsScope": self.scope_id, "agentRsContract": CONTRACT,
-                "agentRsKey": key, "agentRsAt": args.at
+                "agentRsKey": key, "agentRsAt": args.at, "agentRsTitle": args.title
             }}
         }))
     }
@@ -543,13 +555,34 @@ impl GoogleCalendar {
             let actual = timestamp(field(&event[name], "dateTime")?).map_err(|_| conflict())?;
             Ok(Some(actual) == timestamp(field(&expected[name], "dateTime")?).ok())
         };
+        let private_matches = event
+            .get("extendedProperties")
+            .and_then(|ep| ep.get("private"))
+            .and_then(Value::as_object)
+            .is_some_and(|actual| {
+                let expected = expected["extendedProperties"]["private"]
+                    .as_object()
+                    .expect("private properties object");
+                let has_title = actual.contains_key("agentRsTitle");
+                let expected_len = if has_title {
+                    expected.len()
+                } else {
+                    // Preserve compatibility with reminders created before `agentRsTitle` existed.
+                    expected.len() - 1
+                };
+                actual.len() == expected_len
+                    && ["agentRsScope", "agentRsContract", "agentRsKey", "agentRsAt"]
+                        .iter()
+                        .all(|k| actual.get(*k) == expected.get(*k))
+                    && (!has_title || actual.get("agentRsTitle") == expected.get("agentRsTitle"))
+            });
         if event["id"] != expected["id"]
             || event["status"] != "confirmed"
             || event["summary"] != expected["summary"]
             || event["visibility"] != "private"
             || event["transparency"] != "transparent"
             || event["reminders"] != expected["reminders"]
-            || event["extendedProperties"]["private"] != expected["extendedProperties"]["private"]
+            || !private_matches
             || event
                 .get("recurrence")
                 .is_some_and(|value| value.as_array().is_none_or(|rules| !rules.is_empty()))
@@ -688,6 +721,19 @@ struct Page {
     next_page_token: Option<String>,
 }
 fn decode_page(value: Value) -> Result<Page> {
+    let Some(object) = value.as_object() else {
+        return Err(protocol("invalid event page"));
+    };
+    if object.contains_key("error") {
+        return Err(protocol("calendar page returned an error envelope"));
+    }
+    let has_items = object.get("items").is_some_and(Value::is_array);
+    let is_events_list =
+        object.get("kind").and_then(Value::as_str) == Some("calendar#events")
+            && !object.contains_key("items");
+    if !has_items && !is_events_list {
+        return Err(protocol("invalid event page"));
+    }
     serde_json::from_value(value).map_err(|_| protocol("invalid event page"))
 }
 

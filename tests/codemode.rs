@@ -397,8 +397,8 @@ async fn a_script_that_ends_is_the_final_output() {
             "error": "boom",
             "logs": ["logged"],
             "calls": [
-                {"tool": "search", "status": "rejected"},
                 {"tool": "search", "id": "c0", "status": "succeeded"},
+                {"tool": "search", "status": "rejected"},
                 {"tool": "search", "status": "not_dispatched"},
             ],
         }))
@@ -1584,7 +1584,7 @@ impl Tool for Wrapped {
 #[test]
 fn a_typed_tool_declares_the_type_of_its_result() {
     let tool = find_contacts();
-    let typed = "/** The find_contacts tool. */\ndeclare function find_contacts(input: {\n  q: string;\n}): Promise<{\n  data: {\n    email?: string | null;\n    id: number;\n    /** As the user saved it. */\n    name: string;\n  }[];\n  next?: string | null;\n}>;\n";
+    let typed = "/** The find_contacts tool. */\ndeclare function find_contacts(input: {\n  q: string;\n}): Promise<{\n  data: {\n    email: string | null;\n    id: number;\n    /** As the user saved it. */\n    name: string;\n  }[];\n  next?: string | null;\n}>;\n";
     assert_eq!(declaration(tool.spec(), tool.output_schema()), typed);
     assert!(description(std::slice::from_ref(&tool)).contains(typed));
     // A tool with no output schema, or a wrapper that does not pass one on, stays `unknown`.

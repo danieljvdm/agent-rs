@@ -13,7 +13,7 @@ use rmcp::{
 };
 use std::{
     collections::HashSet,
-    io,
+    fmt, io,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -120,6 +120,33 @@ impl Drop for RequestGuard {
     }
 }
 
+/// Transport send failure distinguishing requests rejected locally before any write from I/O
+/// failures that may have partially or fully reached the server.
+#[derive(Debug)]
+pub(super) enum TransportError {
+    /// Rejected before any byte was written to the server's stdin. The connection remains healthy
+    /// and the server never saw the request.
+    NotSent(String),
+    /// Failed while writing or flushing to stdin; delivery is uncertain.
+    Io(io::Error),
+}
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSent(reason) => f.write_str(reason),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for TransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotSent(_) => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
 /// rmcp's standard stdio transport buffers an unbounded line in the pinned version. This one
 /// caps each frame before decoding it, and treats a malformed or truncated frame as a
 /// disconnect.
@@ -129,28 +156,31 @@ struct BoundedStdio {
     core: Arc<Core>,
 }
 impl Transport<RoleClient> for BoundedStdio {
-    type Error = io::Error;
+    type Error = TransportError;
     fn send(
         &mut self,
         item: TxJsonRpcMessage<RoleClient>,
-    ) -> impl Future<Output = io::Result<()>> + Send + 'static {
+    ) -> impl Future<Output = std::result::Result<(), TransportError>> + Send + 'static {
         let writer = self.write.clone();
         let core = self.core.clone();
         async move {
             if core.changed.load(Ordering::Acquire) {
-                return Err(io::Error::other("MCP catalog changed"));
+                return Err(TransportError::NotSent("MCP catalog changed".into()));
             }
-            let mut bytes = serde_json::to_vec(&item)?;
+            let mut bytes = serde_json::to_vec(&item)
+                .map_err(|error| TransportError::NotSent(format!("MCP request encoding failed: {error}")))?;
             if bytes.len() > core.options.max_message_bytes {
-                return Err(io::Error::other("MCP request exceeds message limit"));
+                return Err(TransportError::NotSent(
+                    "MCP request exceeds message limit".into(),
+                ));
             }
             bytes.push(b'\n');
             let mut writer = writer.lock().await;
             let writer = writer
                 .as_mut()
-                .ok_or_else(|| io::Error::other("MCP stdin closed"))?;
-            writer.write_all(&bytes).await?;
-            writer.flush().await
+                .ok_or_else(|| TransportError::NotSent("MCP stdin closed".into()))?;
+            writer.write_all(&bytes).await.map_err(TransportError::Io)?;
+            writer.flush().await.map_err(TransportError::Io)
         }
     }
 
@@ -212,7 +242,7 @@ impl Transport<RoleClient> for BoundedStdio {
         }
     }
 
-    async fn close(&mut self) -> io::Result<()> {
+    async fn close(&mut self) -> std::result::Result<(), TransportError> {
         self.core.stop.cancel();
         self.write.lock().await.take();
         Ok(())

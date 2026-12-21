@@ -60,7 +60,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, error::Error as StdError, sync::Arc, time::Duration};
 use tokio::{process::Command, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use transport::{Core, RequestGuard};
+use transport::{Core, RequestGuard, TransportError};
 
 /// A tool as the server describes it in `tools/list`: the
 /// [`rmcp`](https://docs.rs/rmcp) SDK's type, whose version this crate pins exactly.
@@ -416,7 +416,9 @@ impl Drop for McpClient {
 /// - A JSON-RPC error reply to `tools/call` is `Failed`, with the reply as
 ///   `{"error": {"code", "message", "data"}}`.
 /// - A call that was never sent is `Failed` with `{"error": {"message"}}`: the connection had
-///   closed, the catalog no longer matched the snapshot, or re-listing it failed.
+///   closed, the catalog no longer matched the snapshot, re-listing it failed, or the outbound
+///   request was rejected locally before any write (for example, exceeding `max_message_bytes`,
+///   which leaves a healthy connection usable).
 /// - Once `tools/call` was sent, anything else is an [`Error::Tool`], since the server may have
 ///   acted: the transport failing, the request timing out, a malformed, truncated, incomplete
 ///   or oversized reply, or a success whose `structuredContent` violates the declared output
@@ -521,6 +523,7 @@ impl Tool for McpTool {
             Err(RpcError::Remote(error)) => {
                 return Ok(ToolOutput::Failed(json!({ "error": error })));
             }
+            Err(RpcError::NotSent(reason)) => return Ok(not_sent(reason)),
             Err(RpcError::Local(error)) => return Err(error),
         };
         let is_error = result.is_error == Some(true);
@@ -557,9 +560,11 @@ fn tool_error(message: &'static str, cause: impl Into<Box<dyn StdError + Send + 
     Error::Tool(ErrorDetail::caused_by(message, cause))
 }
 
-/// Why a request produced no result: the server rejected it, or it failed on this side.
+/// Why a request produced no result: the server rejected it, it was rejected locally before
+/// writing to stdin, or it failed after dispatch started.
 enum RpcError {
     Remote(ErrorData),
+    NotSent(String),
     Local(Error),
 }
 
@@ -603,6 +608,19 @@ impl Session {
                 guard.finish();
                 Err(RpcError::Remote(error))
             }
+            Ok(Err(ServiceError::TransportSend(error)))
+                if error
+                    .error
+                    .downcast_ref::<TransportError>()
+                    .is_some_and(|e| matches!(e, TransportError::NotSent(_))) =>
+            {
+                guard.finish();
+                let reason = match error.error.downcast_ref::<TransportError>() {
+                    Some(TransportError::NotSent(reason)) => reason.clone(),
+                    _ => unreachable!(),
+                };
+                Err(RpcError::NotSent(reason))
+            }
             // The protocol task ends every open request once the connection closes; report
             // why it closed instead.
             Ok(Err(_)) if self.core.stop.is_cancelled() => {
@@ -639,6 +657,7 @@ impl Session {
                 Err(RpcError::Remote(error)) => {
                     return Err(tool_error("MCP server rejected tools/list", error));
                 }
+                Err(RpcError::NotSent(reason)) => return Err(Error::tool(reason)),
                 Err(RpcError::Local(error)) => return Err(error),
             };
             // Counted, not buffered: the page is already decoded.
@@ -731,35 +750,85 @@ fn result_schema(declared: Option<&serde_json::Map<String, Value>>) -> Value {
         "required": ["content"],
     });
     if let Some(declared) = declared {
-        let mut declared = declared.clone();
-        // The declared schema is no longer the root, and must not claim to be.
-        declared.remove("$schema");
-        declared.remove("$id");
-        let mut declared = Value::Object(declared);
-        rebase_references(&mut declared);
+        let mut declared = Value::Object(declared.clone());
+        rebase_schema(&mut declared, "/properties/structuredContent", true);
         schema["properties"]["structuredContent"] = declared;
         schema["required"] = json!(["content", "structuredContent"]);
     }
     schema
 }
 
-/// Points every local `$ref` of a schema at where [`result_schema`] puts that schema.
-fn rebase_references(schema: &mut Value) {
-    match schema {
-        Value::Object(object) => {
-            for (key, value) in object {
-                match (key.as_str(), value) {
-                    ("$ref", Value::String(reference)) if reference.starts_with('#') => {
-                        reference.insert_str(1, "/properties/structuredContent");
-                    }
-                    // Data, not schemas.
-                    ("const" | "enum" | "default" | "examples", _) => {}
-                    (_, value) => rebase_references(value),
-                }
+/// Points every local `$ref` in schema positions of `schema` at `prefix`, removing root `$schema`
+/// and `$id` while leaving property names, data keywords (`const`, `enum`, `default`, `examples`),
+/// and nested `$id` resource roots untouched.
+fn rebase_schema(schema: &mut Value, prefix: &str, root: bool) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    if root {
+        object.remove("$schema");
+        object.remove("$id");
+    } else if object.contains_key("$id") {
+        // A nested `$id` introduces a new resource root; its local refs are relative to it.
+        return;
+    }
+    if let Some(Value::String(reference)) = object.get_mut("$ref")
+        && (reference == "#" || reference.starts_with("#/"))
+    {
+        reference.insert_str(1, prefix);
+    }
+    for key in [
+        "not",
+        "if",
+        "then",
+        "else",
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "propertyNames",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "contentSchema",
+    ] {
+        if let Some(child) = object.get_mut(key) {
+            rebase_schema(child, prefix, false);
+        }
+    }
+    if let Some(items) = object.get_mut("items") {
+        match items {
+            Value::Object(_) => rebase_schema(items, prefix, false),
+            Value::Array(list) => list
+                .iter_mut()
+                .for_each(|child| rebase_schema(child, prefix, false)),
+            _ => {}
+        }
+    }
+    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+        if let Some(Value::Array(list)) = object.get_mut(key) {
+            for child in list {
+                rebase_schema(child, prefix, false);
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(rebase_references),
-        _ => {}
+    }
+    for key in [
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+    ] {
+        if let Some(Value::Object(map)) = object.get_mut(key) {
+            for child in map.values_mut() {
+                rebase_schema(child, prefix, false);
+            }
+        }
+    }
+    if let Some(Value::Object(map)) = object.get_mut("dependencies") {
+        for child in map.values_mut() {
+            if child.is_object() {
+                rebase_schema(child, prefix, false);
+            }
+        }
     }
 }
 

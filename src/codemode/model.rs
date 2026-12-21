@@ -59,6 +59,7 @@ impl ScriptModel {
         tools: impl IntoIterator<Item = Arc<dyn Tool>>,
         limits: ScriptLimits,
     ) -> Result<Self> {
+        limits.validate()?;
         let mut by_name = HashMap::new();
         let mut identifiers = HashMap::new();
         let mut functions = Vec::new();

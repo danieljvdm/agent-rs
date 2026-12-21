@@ -254,8 +254,9 @@ impl Session {
         limits: &ScriptLimits,
         cancel: CancellationToken,
     ) -> Result<Self> {
+        let memory_limit = limits.validate()?;
         let runtime = Runtime::new().map_err(js_error)?;
-        runtime.set_memory_limit(limits.max_memory_bytes);
+        runtime.set_memory_limit(memory_limit.get());
         let flag = cancel.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || flag.is_cancelled())));
         let context = Context::custom::<Intrinsics>(&runtime).map_err(js_error)?;
