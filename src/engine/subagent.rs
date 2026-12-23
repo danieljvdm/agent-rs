@@ -17,7 +17,9 @@
 //!   again.
 //! - **Failed commits.** Once a commit of the parent fails, no child commit is accepted and every
 //!   child is stopped; the window drains and reports the failure.
-use super::{Admission, Admitted, Definition, Event, Finished, Start, Window, Work, commit};
+use super::{
+    Admission, Admitted, CommitTarget, Definition, Event, Finished, Start, Window, Work, commit,
+};
 use crate::children::{self, ResultMapper, error_value};
 use crate::context::{Sizes, encoded_len};
 use crate::{
@@ -447,7 +449,12 @@ impl Definition {
         let future = async move {
             let sizes = &mut Sizes::default();
             let result = definition
-                .drive(&mut working, sizes, &checkpoint, control)
+                .drive(
+                    &mut working,
+                    sizes,
+                    CommitTarget::Checkpoint(&checkpoint),
+                    control,
+                )
                 .await;
             Finished::Child { index, result }
         };
@@ -628,7 +635,7 @@ impl Checkpoint for ChildCheckpoint {
 pub(super) async fn commit_child(
     definition: &Definition,
     state: &mut RunState,
-    checkpoint: &dyn Checkpoint,
+    checkpoint: CommitTarget<'_>,
     control: &RunControl,
     window: &mut Window,
     request: ChildCommit,

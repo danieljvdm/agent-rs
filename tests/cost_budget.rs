@@ -90,25 +90,26 @@ const TOOL_SCHEDULE_VIRTUAL_MS: u64 = 310;
 
 // Heap allocations on the driving thread: (count, requested bytes), with headroom.
 /// `Agent::run` of a final-only response in an empty conversation.
-const ALLOC_RUN_EMPTY_CONVERSATION: Budget = Budget::new(31, 2_052);
+const ALLOC_RUN_EMPTY_CONVERSATION: Budget = Budget::new(26, 1_874);
 /// The same run in a conversation holding 1,024 prior entries: one copy into the run's prior
-/// context and one into the model request, and the size of each entry, kept for later turns.
-const ALLOC_RUN_1024_PRIOR_ENTRIES: Budget = Budget::new(6_185, 1_753_528);
+/// context (borrowed into the model request without a second copy) and the size of each entry,
+/// kept for later turns.
+const ALLOC_RUN_1024_PRIOR_ENTRIES: Budget = Budget::new(3_108, 992_092);
 /// `Agent::run` of four rounds of one tool each in an empty conversation.
-const ALLOC_RUN_FOUR_TOOL_ROUNDS: Budget = Budget::new(430, 50_970);
+const ALLOC_RUN_FOUR_TOOL_ROUNDS: Budget = Budget::new(280, 30_850);
 /// The same workloads with a minimal enabled subscriber (see `MinimalSubscriber`).
-const ALLOC_TRACED_RUN_EMPTY: Budget = Budget::new(31, 2_052);
-const ALLOC_TRACED_RUN_FOUR_TOOL_ROUNDS: Budget = Budget::new(438, 54_682);
+const ALLOC_TRACED_RUN_EMPTY: Budget = Budget::new(26, 1_874);
+const ALLOC_TRACED_RUN_FOUR_TOOL_ROUNDS: Budget = Budget::new(288, 35_298);
 /// `Agent::drive` of a final response streamed as 64 text deltas of 16 bytes, observed through
 /// an attached progress channel that a receiver drains concurrently. Includes the scripted
 /// model's copy of each delta, so the engine itself must add no allocation per delta. Bytes
 /// include the channel's two 32-slot blocks of 72-byte `ProgressEvent`s, a per-channel cost;
 /// naming a child's parent (`parent_run_id`) took the event from 40 bytes to 64, and a second
 /// string kind (`ReasoningDelta`) cost `ProgressKind` its niche tag, taking it to 72.
-const ALLOC_STREAM_64_DELTAS_OBSERVED: Budget = Budget::new(98, 12_930);
+const ALLOC_STREAM_64_DELTAS_OBSERVED: Budget = Budget::new(98, 13_178);
 /// `Agent::run` of a final-only response for an agent with typed input and output, in an empty
 /// conversation: includes validating the input and the output against their types.
-const ALLOC_RUN_TYPED_EMPTY_CONVERSATION: Budget = Budget::new(56, 7_830);
+const ALLOC_RUN_TYPED_EMPTY_CONVERSATION: Budget = Budget::new(43, 5_724);
 /// `Agent::clone` with four typed tools (once per spawned durable run and per `accept`).
 const ALLOC_AGENT_CLONE: Budget = Budget::new(0, 0);
 /// `Agent::drive` of a settled run decoded from storage, with four typed tools: only the
@@ -167,7 +168,7 @@ const SQLITE_TRANSACTIONS_STEERED_DURING_MODEL: u64 = 6;
 const SQLITE_RECORD_BYTES_PER_STEERING: u64 = 480;
 /// `Agent::drive` of a final-only run whose history holds 16 applied steering instructions,
 /// all pinned in context.
-const ALLOC_DRIVE_16_STEERING_ENTRIES: Budget = Budget::new(33, 6_658);
+const ALLOC_DRIVE_16_STEERING_ENTRIES: Budget = Budget::new(14, 4_112);
 
 /// Allowance above a measured allocation or record-byte budget.
 const HEADROOM_PERCENT: u64 = 2;

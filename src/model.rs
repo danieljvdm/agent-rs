@@ -92,6 +92,55 @@ pub struct ModelRequest {
     /// as a summary either way.
     pub allow_tool_calls: bool,
 }
+/// A borrowed view of one model turn, passed to [`Model::stream_borrowed`].
+///
+/// Avoids cloning every selected [`HistoryEntry`] on every turn when an adapter only needs to read
+/// or encode the request before starting its stream.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ModelRequestRef<'a> {
+    /// The run the turn belongs to; [`Model::cleanup`] receives the same ID.
+    pub run_id: RunId,
+    /// The agent's system instructions.
+    pub instructions: &'a Arc<str>,
+    /// The agent's provider settings.
+    pub config: &'a Arc<ModelConfig>,
+    /// The turn's context, oldest first, borrowed from the run's state.
+    pub history: &'a [&'a HistoryEntry],
+    /// Lower-trust reference data from the agent's `ContextPolicy`, kept separate from history
+    /// and instructions.
+    pub derived_context: &'a [Value],
+    /// The tools the model may call, in the order the agent declared them.
+    pub tools: &'a Arc<[ToolSpec]>,
+    /// JSON Schema of the agent's output type.
+    pub output_schema: &'a Arc<Value>,
+    /// The run's one-based model call number, counting every attempt across restarts.
+    pub turn: u32,
+    /// [`Limits::max_response_bytes`]: streamed text and the encoded response must each fit it.
+    pub max_response_bytes: usize,
+    /// Tokens the model may generate on this turn.
+    pub remaining_tokens: u64,
+    /// Whether the model may call tools on this turn.
+    pub allow_tool_calls: bool,
+}
+impl ModelRequestRef<'_> {
+    /// Clones the borrowed history and derived context into an owned [`ModelRequest`].
+    pub fn to_owned(&self) -> ModelRequest {
+        ModelRequest {
+            run_id: self.run_id,
+            instructions: self.instructions.clone(),
+            config: self.config.clone(),
+            history: self.history.iter().map(|entry| (*entry).clone()).collect(),
+            derived_context: self.derived_context.to_vec(),
+            tools: self.tools.clone(),
+            output_schema: self.output_schema.clone(),
+            turn: self.turn,
+            max_response_bytes: self.max_response_bytes,
+            remaining_tokens: self.remaining_tokens,
+            allow_tool_calls: self.allow_tool_calls,
+        }
+    }
+}
 impl ModelRequest {
     /// A first turn of `run_id` over `history`, for calling a model outside the engine, such as
     /// in a provider's own tests. Set further fields on the result. It has no instructions,
@@ -169,6 +218,18 @@ pub trait Model: Send + Sync {
     /// however it ended, for work handed to other tasks.
     async fn stream(&self, request: ModelRequest, cancel: CancellationToken)
     -> Result<ModelStream>;
+    /// Like [`stream`](Self::stream), borrowing the turn's history instead of cloning it.
+    ///
+    /// Adapters that read or encode the request before returning a stream can implement this to
+    /// avoid cloning history on every turn. The default clones the request and forwards to
+    /// [`stream`](Self::stream).
+    async fn stream_borrowed(
+        &self,
+        request: ModelRequestRef<'_>,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream> {
+        self.stream(request.to_owned(), cancel).await
+    }
     /// Releases what the run's turn left behind, after every turn, however it ended, within
     /// [`Limits::cleanup_timeout_ms`]. An error fails the run.
     async fn cleanup(&self, _run_id: RunId) -> Result<()> {
@@ -208,10 +269,22 @@ impl ScriptedModel {
 #[async_trait]
 impl Model for ScriptedModel {
     async fn stream(&self, request: ModelRequest, _: CancellationToken) -> Result<ModelStream> {
+        self.scripted_turn(request.turn)
+    }
+    async fn stream_borrowed(
+        &self,
+        request: ModelRequestRef<'_>,
+        _: CancellationToken,
+    ) -> Result<ModelStream> {
+        self.scripted_turn(request.turn)
+    }
+}
+impl ScriptedModel {
+    fn scripted_turn(&self, turn: u32) -> Result<ModelStream> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let events = self
             .turns
-            .get(request.turn.saturating_sub(1) as usize)
+            .get(turn.saturating_sub(1) as usize)
             .ok_or_else(|| Error::provider("script exhausted"))?
             .clone();
         Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))

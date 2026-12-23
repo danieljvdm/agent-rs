@@ -99,7 +99,7 @@ pub(crate) async fn cleanup(
     timeout_ms: u64,
     future: impl Future<Output = Result<()>>,
 ) -> std::result::Result<Result<()>, tokio::time::error::Elapsed> {
-    let result = tokio::time::timeout(Duration::from_millis(timeout_ms), future)
+    let result = crate::engine::timeout_work(timeout_ms, future)
         .instrument(span.clone())
         .await;
     record_cleanup(&span, call, tool, timeout_ms, &result);

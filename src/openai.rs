@@ -24,8 +24,8 @@
 //! - <https://developers.openai.com/api/docs/guides/structured-outputs>
 
 use crate::{
-    Error, HistoryEntry, Model, ModelEvent, ModelRequest, ModelResponse, ModelStream, Result,
-    TokenUsage, ToolCall,
+    Error, HistoryEntry, Model, ModelEvent, ModelRequest, ModelRequestRef, ModelResponse,
+    ModelStream, Result, TokenUsage, ToolCall,
 };
 use async_trait::async_trait;
 use reqwest::Client;
@@ -95,14 +95,43 @@ impl Model for OpenAiModel {
             .stream(&body, Parser::new(limit), limit, cancel)
             .await
     }
+
+    async fn stream_borrowed(
+        &self,
+        request: ModelRequestRef<'_>,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream> {
+        let limit = request.max_response_bytes;
+        let body = request_body_ref(request)?;
+        self.transport
+            .stream(&body, Parser::new(limit), limit, cancel)
+            .await
+    }
 }
 
 fn request_body(request: ModelRequest) -> Result<Value> {
-    validate_request(&request)?;
-    let mut messages = vec![json!({"role":"developer", "content": &*request.instructions})];
-    push_derived_context(&mut messages, &request.derived_context);
-    push_history(&mut messages, request.history, Render::Json)?;
-    let schema = output_schema(request.output_schema);
+    let history: Vec<&HistoryEntry> = request.history.iter().collect();
+    request_body_ref(ModelRequestRef {
+        run_id: request.run_id,
+        instructions: &request.instructions,
+        config: &request.config,
+        history: &history,
+        derived_context: &request.derived_context,
+        tools: &request.tools,
+        output_schema: &request.output_schema,
+        turn: request.turn,
+        max_response_bytes: request.max_response_bytes,
+        remaining_tokens: request.remaining_tokens,
+        allow_tool_calls: request.allow_tool_calls,
+    })
+}
+
+fn request_body_ref(request: ModelRequestRef<'_>) -> Result<Value> {
+    validate_request_ref(&request)?;
+    let mut messages = vec![json!({"role":"developer", "content": &**request.instructions})];
+    push_derived_context(&mut messages, request.derived_context);
+    push_history_ref(&mut messages, request.history, Render::Json)?;
+    let schema = output_schema(request.output_schema.clone());
     let mut body = json!({
         "model":request.config.model, "messages":messages, "stream":true,
         "stream_options":{"include_usage":true}, "n":1, "store":false,
@@ -136,70 +165,87 @@ pub(super) enum Render {
         envelope: bool,
     },
 }
+#[derive(serde::Serialize)]
+struct ValueEnvelope<'a> {
+    value: &'a Value,
+}
+#[derive(serde::Serialize)]
+struct ErrorEnvelope<'a> {
+    error: &'a Value,
+}
 impl Render {
     /// An input or tool result as message text.
-    fn value(self, value: Value) -> String {
+    fn value_ref(self, value: &Value) -> String {
         match (self, value) {
-            (Self::Text { .. }, Value::String(text)) => text,
+            (Self::Text { .. }, Value::String(text)) => text.clone(),
             (_, value) => value.to_string(),
         }
     }
     /// A final model output as the assistant message that produced it.
-    fn output(self, output: Value) -> String {
+    fn output_ref(self, output: &Value) -> String {
         match self {
-            Self::Json | Self::Text { envelope: true } => json!({"value":output}).to_string(),
-            Self::Text { envelope: false } => self.value(output),
+            Self::Json | Self::Text { envelope: true } => {
+                serde_json::to_string(&ValueEnvelope { value: output }).expect("JSON value encodes")
+            }
+            Self::Text { envelope: false } => self.value_ref(output),
         }
     }
 }
 
 /// Appends `history` as Chat Completions messages, rendered by `render`. Each tool exchange
 /// becomes one assistant message with its calls, then one tool message per result in call order.
-fn push_history(
+fn push_history_ref(
     messages: &mut Vec<Value>,
-    history: Vec<HistoryEntry>,
+    history: &[&HistoryEntry],
     render: Render,
 ) -> Result<()> {
-    for entry in history {
+    for &entry in history {
         match entry {
             HistoryEntry::Input(value) => {
-                messages.push(json!({"role":"user", "content": render.value(value)}))
+                messages.push(json!({"role":"user", "content": render.value_ref(value)}))
             }
             HistoryEntry::Steering { instruction, .. } => {
                 messages.push(steering_message(instruction))
             }
-            HistoryEntry::Compaction { summary, .. } => messages.push(compaction_message(&summary)),
+            HistoryEntry::Compaction { summary, .. } => messages.push(compaction_message(summary)),
             HistoryEntry::Exchange { response, results } => {
                 if response.tools.is_empty() {
                     let output = response
                         .output
+                        .as_ref()
                         .ok_or_else(|| Error::input("history has no model output"))?;
                     if !results.is_empty() {
                         return Err(Error::input("history has orphan tool results"));
                     }
-                    messages.push(json!({"role":"assistant", "content": render.output(output)}));
+                    messages
+                        .push(json!({"role":"assistant", "content": render.output_ref(output)}));
                 } else {
                     if response.output.is_some()
                         || results.len() != response.tools.len()
                         || response
                             .tools
                             .iter()
-                            .zip(&results)
+                            .zip(results)
                             .any(|(call, result)| call.id != result.call_id)
                     {
                         return Err(Error::input("history has incomplete tool exchange"));
                     }
-                    let calls: Vec<_> = response.tools.into_iter().map(|call| json!({
+                    let calls: Vec<_> = response.tools.iter().map(|call| json!({
                         "id":call.id, "type":"function", "function":{"name":call.name,"arguments":call.arguments.to_string()}
                     })).collect();
                     messages.push(json!({"role":"assistant","content":null,"tool_calls":calls}));
                     for result in results {
                         let content = if result.is_error {
-                            json!({"error":result.value})
+                            serde_json::to_string(&ErrorEnvelope {
+                                error: &result.value,
+                            })
+                            .expect("JSON value encodes")
                         } else {
-                            result.value
+                            render.value_ref(&result.value)
                         };
-                        messages.push(json!({"role":"tool","tool_call_id":result.call_id,"content":render.value(content)}));
+                        messages.push(
+                            json!({"role":"tool","tool_call_id":result.call_id,"content":content}),
+                        );
                     }
                 }
             }
@@ -209,7 +255,7 @@ fn push_history(
 }
 
 /// Checks what both APIs need before a request is built.
-fn validate_request(request: &ModelRequest) -> Result<()> {
+fn validate_request_ref(request: &ModelRequestRef<'_>) -> Result<()> {
     if request.max_response_bytes == 0 {
         return Err(Error::input("zero response byte limit"));
     }
@@ -250,7 +296,7 @@ fn derived_context_document(derived_context: &[Value]) -> String {
 
 /// A steering instruction as both APIs send it, in its place in history: a user message with the
 /// user's own instruction as written, rather than as JSON.
-fn steering_message(instruction: String) -> Value {
+fn steering_message(instruction: &str) -> Value {
     json!({"role":"user", "content": instruction})
 }
 

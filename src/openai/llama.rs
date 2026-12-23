@@ -4,11 +4,11 @@
 
 use super::{
     Answer, DERIVED_CONTEXT_NOTICE, Parser, Render, derived_context_document, output_schema,
-    push_history,
+    push_history_ref,
     transport::{self, Provider, Transport},
-    validate_request,
+    validate_request_ref,
 };
-use crate::{Model, ModelRequest, ModelStream, Result};
+use crate::{HistoryEntry, Model, ModelRequest, ModelRequestRef, ModelStream, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{Map, Value, json};
@@ -167,6 +167,24 @@ impl Model for LlamaModel {
             )
             .await
     }
+
+    async fn stream_borrowed(
+        &self,
+        request: ModelRequestRef<'_>,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream> {
+        let limit = request.max_response_bytes;
+        let answer = answer(request.output_schema);
+        let body = request_body_ref(request)?;
+        self.transport
+            .stream(
+                &body,
+                Parser::for_provider(Provider::Llama, answer, limit),
+                limit,
+                cancel,
+            )
+            .await
+    }
 }
 
 /// How the model answers for an output `schema`: as plain text when the schema accepts any
@@ -181,8 +199,25 @@ pub(super) fn answer(schema: &Value) -> Answer {
 }
 
 pub(super) fn request_body(request: ModelRequest) -> Result<Value> {
-    validate_request(&request)?;
-    let answer = answer(&request.output_schema);
+    let history: Vec<&HistoryEntry> = request.history.iter().collect();
+    request_body_ref(ModelRequestRef {
+        run_id: request.run_id,
+        instructions: &request.instructions,
+        config: &request.config,
+        history: &history,
+        derived_context: &request.derived_context,
+        tools: &request.tools,
+        output_schema: &request.output_schema,
+        turn: request.turn,
+        max_response_bytes: request.max_response_bytes,
+        remaining_tokens: request.remaining_tokens,
+        allow_tool_calls: request.allow_tool_calls,
+    })
+}
+
+pub(super) fn request_body_ref(request: ModelRequestRef<'_>) -> Result<Value> {
+    validate_request_ref(&request)?;
+    let answer = answer(request.output_schema);
     let mut messages = Vec::new();
     let mut system = request.instructions.to_string();
     if !request.derived_context.is_empty() {
@@ -196,10 +231,10 @@ pub(super) fn request_body(request: ModelRequest) -> Result<Value> {
     }
     if !request.derived_context.is_empty() {
         messages.push(
-            json!({"role":"user", "content": derived_context_document(&request.derived_context)}),
+            json!({"role":"user", "content": derived_context_document(request.derived_context)}),
         );
     }
-    push_history(
+    push_history_ref(
         &mut messages,
         request.history,
         Render::Text {
@@ -221,7 +256,7 @@ pub(super) fn request_body(request: ModelRequest) -> Result<Value> {
     if answer == Answer::Envelope {
         body.insert(
             "response_format".into(),
-            json!({"type":"json_schema","json_schema":{"name":"agent_output","schema":output_schema(request.output_schema)}}),
+            json!({"type":"json_schema","json_schema":{"name":"agent_output","schema":output_schema(request.output_schema.clone())}}),
         );
     }
     if !request.tools.is_empty() {

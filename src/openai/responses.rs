@@ -6,14 +6,14 @@
 //! - <https://developers.openai.com/api/docs/guides/migrate-to-responses>
 
 use super::{
-    Provider, compaction_message, output_schema, output_value, protocol, protocol_caused_by,
-    push_derived_context, steering_message,
+    ErrorEnvelope, Provider, ValueEnvelope, compaction_message, output_schema, output_value,
+    protocol, protocol_caused_by, push_derived_context, steering_message,
     transport::{EventParser, Transport, is_context_overflow},
-    validate_request,
+    validate_request_ref,
 };
 use crate::{
-    Error, HistoryEntry, Model, ModelEvent, ModelRequest, ModelResponse, ModelStream, Result,
-    TokenUsage, ToolCall,
+    Error, HistoryEntry, Model, ModelEvent, ModelRequest, ModelRequestRef, ModelResponse,
+    ModelStream, Result, TokenUsage, ToolCall,
 };
 use async_trait::async_trait;
 use reqwest::Client;
@@ -112,13 +112,42 @@ impl Model for OpenAiResponsesModel {
             .stream(&body, Parser::new(limit), limit, cancel)
             .await
     }
+
+    async fn stream_borrowed(
+        &self,
+        request: ModelRequestRef<'_>,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream> {
+        let limit = request.max_response_bytes;
+        let body = request_body_ref(request)?;
+        self.transport
+            .stream(&body, Parser::new(limit), limit, cancel)
+            .await
+    }
 }
 
 pub(super) fn request_body(request: ModelRequest) -> Result<Value> {
-    validate_request(&request)?;
+    let history: Vec<&HistoryEntry> = request.history.iter().collect();
+    request_body_ref(ModelRequestRef {
+        run_id: request.run_id,
+        instructions: &request.instructions,
+        config: &request.config,
+        history: &history,
+        derived_context: &request.derived_context,
+        tools: &request.tools,
+        output_schema: &request.output_schema,
+        turn: request.turn,
+        max_response_bytes: request.max_response_bytes,
+        remaining_tokens: request.remaining_tokens,
+        allow_tool_calls: request.allow_tool_calls,
+    })
+}
+
+pub(super) fn request_body_ref(request: ModelRequestRef<'_>) -> Result<Value> {
+    validate_request_ref(&request)?;
     let mut input = Vec::new();
-    push_derived_context(&mut input, &request.derived_context);
-    for entry in request.history {
+    push_derived_context(&mut input, request.derived_context);
+    for &entry in request.history {
         match entry {
             HistoryEntry::Input(value) => {
                 input.push(json!({"role":"user", "content":value.to_string()}));
@@ -126,52 +155,56 @@ pub(super) fn request_body(request: ModelRequest) -> Result<Value> {
             HistoryEntry::Steering { instruction, .. } => {
                 input.push(steering_message(instruction));
             }
-            HistoryEntry::Compaction { summary, .. } => input.push(compaction_message(&summary)),
+            HistoryEntry::Compaction { summary, .. } => input.push(compaction_message(summary)),
             HistoryEntry::Exchange { response, results } => {
                 if response.tools.is_empty() {
                     let output = response
                         .output
+                        .as_ref()
                         .ok_or_else(|| Error::input("history has no model output"))?;
                     if !results.is_empty() {
                         return Err(Error::input("history has orphan tool results"));
                     }
-                    input.push(
-                        json!({"role":"assistant", "content":json!({"value":output}).to_string()}),
-                    );
+                    let content = serde_json::to_string(&ValueEnvelope { value: output })
+                        .expect("JSON value encodes");
+                    input.push(json!({"role":"assistant", "content":content}));
                 } else {
                     if response.output.is_some()
                         || results.len() != response.tools.len()
                         || response
                             .tools
                             .iter()
-                            .zip(&results)
+                            .zip(results)
                             .any(|(call, result)| call.id != result.call_id)
                     {
                         return Err(Error::input("history has incomplete tool exchange"));
                     }
-                    for call in response.tools {
+                    for call in &response.tools {
                         input.push(json!({"type":"function_call", "call_id":call.id,
                             "name":call.name, "arguments":call.arguments.to_string()}));
                     }
                     for result in results {
                         let output = if result.is_error {
-                            json!({"error":result.value})
+                            serde_json::to_string(&ErrorEnvelope {
+                                error: &result.value,
+                            })
+                            .expect("JSON value encodes")
                         } else {
-                            result.value
+                            result.value.to_string()
                         };
                         input.push(json!({"type":"function_call_output",
-                            "call_id":result.call_id, "output":output.to_string()}));
+                            "call_id":result.call_id, "output":output}));
                     }
                 }
             }
         }
     }
     let mut body = json!({
-        "model":request.config.model, "instructions":&*request.instructions, "input":input,
+        "model":request.config.model, "instructions":&**request.instructions, "input":input,
         "stream":true, "store":false, "background":false, "truncation":"disabled",
         "max_output_tokens":request.remaining_tokens,
         "text":{"format":{"type":"json_schema", "name":"agent_output", "strict":false,
-            "schema":output_schema(request.output_schema)}},
+            "schema":output_schema(request.output_schema.clone())}},
     });
     if let Some(temperature) = request.config.temperature {
         body["temperature"] = json!(temperature);

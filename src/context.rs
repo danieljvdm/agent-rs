@@ -430,15 +430,15 @@ pub(crate) fn latest_exchange(history: &[HistoryEntry]) -> Option<usize> {
 ///
 /// After a compaction its entry is pinned too and sent first, optional entries reach back no
 /// further than the first entry it kept, and no other compaction is sent.
-fn select_history(
-    prior: &[HistoryEntry],
-    history: &[HistoryEntry],
+fn select_history<'a>(
+    prior: &'a [HistoryEntry],
+    history: &'a [HistoryEntry],
     (prior_sizes, history_sizes): (&[usize], &[usize]),
     max_bytes: usize,
     derived: &mut Vec<Value>,
     max_derived_bytes: usize,
     pinned: impl Fn(&HistoryEntry) -> bool,
-) -> Result<(Vec<HistoryEntry>, usize)> {
+) -> Result<(Vec<&'a HistoryEntry>, usize)> {
     let latest_exchange = latest_exchange(history);
     let is_pinned = |index: usize| pins(history, index, latest_exchange, &pinned);
     let compacted = compacted(prior, history);
@@ -483,13 +483,13 @@ fn select_history(
         }
     }
     let mut selected = Vec::with_capacity(window.entries);
-    selected.extend(summary.map(|(entry, _)| entry.clone()));
+    selected.extend(summary.map(|(entry, _)| entry));
     let optional = prior[prior_start..].iter().chain(
         (history.iter().enumerate())
             .filter(|&(index, _)| index >= cut || is_pinned(index))
             .map(|(_, entry)| entry),
     );
-    selected.extend(optional.filter(|entry| !is_compaction(entry)).cloned());
+    selected.extend(optional.filter(|entry| !is_compaction(entry)));
     Ok((selected, derived_bytes))
 }
 
@@ -521,12 +521,12 @@ fn fit_derived(items: &mut Vec<Value>, cap: usize, room: usize) -> usize {
 /// History and derived context for one model turn. Without a policy this is the default context:
 /// a bounded suffix of complete exchanges that always holds the current input.
 #[tracing::instrument(name = "assemble_context", level = "debug", skip_all)]
-pub(crate) async fn assemble(
-    state: &RunState,
+pub(crate) async fn assemble<'a>(
+    state: &'a RunState,
     sizes: &mut Sizes,
     policy: Option<&(Arc<dyn ContextPolicy>, usize)>,
     cancel: &CancellationToken,
-) -> Result<(Vec<HistoryEntry>, Vec<Value>, usize)> {
+) -> Result<(Vec<&'a HistoryEntry>, Vec<Value>, usize)> {
     let (prior, history, max_bytes) = (
         &state.prior_context,
         &state.history,
@@ -649,7 +649,7 @@ mod tests {
                         |_| false,
                     )
                     .ok()
-                    .map(|(selected, _)| selected);
+                    .map(|(selected, _)| selected.into_iter().cloned().collect());
                     assert_eq!(
                         actual, expected,
                         "prior {prior_len}, exchanges {exchanges}, max {max}"
