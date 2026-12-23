@@ -5,8 +5,8 @@ use crate::types::{
     STATE_VERSION, check_json_depth, check_prior_context_envelope, check_response_depth, now_ms,
 };
 use crate::{
-    AllowAll, Authorizer, ContextPolicy, Error, ErrorDetail, Execution, HistoryEntry, Limits,
-    Model, ModelConfig, ModelEvent, ModelRequest, ModelResponse, Operation, OperationStatus, Phase,
+    Authorizer, ContextPolicy, Error, ErrorDetail, Execution, HistoryEntry, Limits, Model,
+    ModelConfig, ModelEvent, ModelRequestRef, ModelResponse, Operation, OperationStatus, Phase,
     ProgressEvent, ProgressKind, Result, RetryPolicy, RunId, RunState, Settlement, StopReason,
     Tool, ToolCall, ToolContext, ToolOutput, ToolResult, ToolSpec, Usage, WaitRequest,
 };
@@ -126,7 +126,7 @@ struct Definition {
     output_schema: Arc<Value>,
     validate_input: Validator,
     validate_output: Validator,
-    authorizer: Arc<dyn Authorizer>,
+    authorizer: Option<Arc<dyn Authorizer>>,
     context_policy: Option<(Arc<dyn ContextPolicy>, usize)>,
     /// The model's context window, if the agent compacts conversations to stay inside it.
     context_window: Option<ContextWindow>,
@@ -159,7 +159,7 @@ impl Agent {
             config: ModelConfig::default(),
             tools: Vec::new(),
             limits: Limits::default(),
-            authorizer: Arc::new(AllowAll),
+            authorizer: None,
             context_policy: None,
             context_window: None,
             subagents: None,
@@ -339,7 +339,7 @@ impl<I, O> Agent<I, O> {
     ) -> Result<()> {
         let sizes = &mut Sizes::default();
         self.definition
-            .drive(state, sizes, checkpoint, control)
+            .drive(state, sizes, CommitTarget::Checkpoint(checkpoint), control)
             .await
     }
 }
@@ -449,7 +449,7 @@ impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
             .drive(
                 restore.state.as_mut().expect("state held for drive"),
                 sizes,
-                &MemoryCheckpoint,
+                CommitTarget::Memory,
                 control,
             )
             .await;
@@ -565,7 +565,7 @@ pub struct AgentBuilder<I = Value, O = Value> {
     config: ModelConfig,
     tools: Vec<Arc<dyn Tool>>,
     limits: Limits,
-    authorizer: Arc<dyn Authorizer>,
+    authorizer: Option<Arc<dyn Authorizer>>,
     context_policy: Option<(Arc<dyn ContextPolicy>, usize)>,
     context_window: Option<ContextWindow>,
     subagents: Option<(usize, Vec<Subagent>)>,
@@ -597,9 +597,9 @@ impl<I, O> AgentBuilder<I, O> {
         self.limits = limits;
         self
     }
-    /// Decides whether each tool call may run. Defaults to [`AllowAll`].
+    /// Decides whether each tool call may run. Defaults to [`AllowAll`](crate::AllowAll).
     pub fn authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
-        self.authorizer = authorizer;
+        self.authorizer = Some(authorizer);
         self
     }
     /// Opt into a [`ContextPolicy`]. `max_derived_bytes` caps the encoded array of its derived
@@ -996,13 +996,19 @@ impl std::fmt::Debug for ConversationId {
         self.as_str().fmt(f)
     }
 }
+#[derive(Clone, Copy)]
+pub(super) enum CommitTarget<'a> {
+    Memory,
+    Checkpoint(&'a dyn Checkpoint),
+}
+
 /// The state machine runs on the shared definition of the agent being driven.
 impl Definition {
-    async fn drive(
+    pub(super) async fn drive(
         &self,
         state: &mut RunState,
         sizes: &mut Sizes,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: CommitTarget<'_>,
         control: RunControl,
     ) -> Result<()> {
         let span = tracing::info_span!("invoke_agent",
@@ -1246,7 +1252,7 @@ impl Definition {
         &self,
         state: &mut RunState,
         sizes: &mut Sizes,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: CommitTarget<'_>,
         control: &RunControl,
         turn: Turn,
     ) -> Result<()> {
@@ -1351,12 +1357,15 @@ impl Definition {
                             .saturating_add(state.usage.output_tokens),
                     );
                     let mut output_schema = self.output_schema.clone();
-                    if let Some(instruction) = summary {
+                    let summary_entry = summary.map(|instruction| {
                         // Sent as a steering instruction is: the user's words, as written.
-                        history.push(HistoryEntry::Steering {
+                        HistoryEntry::Steering {
                             id: crate::SteeringId::nil(),
                             instruction,
-                        });
+                        }
+                    });
+                    if let Some(entry) = &summary_entry {
+                        history.push(entry);
                         // A summary is text. An agent that already answers in text keeps its own
                         // schema, so the request differs from a turn's only at its end.
                         if !crate::model::takes_any_text(&output_schema) {
@@ -1375,7 +1384,7 @@ impl Definition {
                                 let tokens = (request_estimate.density)
                                     .tokens(request_overhead + encoded_len(&history));
                                 let instruction_tokens = history.last().map_or(0, |entry| {
-                                    request_estimate.density.tokens(encoded_len(entry))
+                                    request_estimate.density.tokens(encoded_len(*entry))
                                 });
                                 let uncertain = request_estimate
                                     .uncertain
@@ -1391,14 +1400,14 @@ impl Definition {
                         };
                         remaining_tokens = remaining_tokens.min(room);
                     }
-                    let request = ModelRequest {
+                    let request = ModelRequestRef {
                         run_id: state.id,
-                        instructions: self.instructions.clone(),
-                        config: self.config.clone(),
-                        history,
-                        derived_context,
-                        tools: self.tool_specs.clone(),
-                        output_schema,
+                        instructions: &self.instructions,
+                        config: &self.config,
+                        history: &history,
+                        derived_context: &derived_context,
+                        tools: &self.tool_specs,
+                        output_schema: &output_schema,
                         // Children's model calls are in the run's usage but are not its turns.
                         turn: (state.usage.model_calls)
                             .saturating_sub(state.child_usage.model_calls),
@@ -1408,7 +1417,7 @@ impl Definition {
                     };
                     let mut stream = self
                         .model
-                        .stream(request, operation_cancel.clone())
+                        .stream_borrowed(request, operation_cancel.clone())
                         .await
                         .map_err(provider_error)?;
                     let mut response = None;
@@ -1540,11 +1549,11 @@ impl Definition {
                 emit(state, control, ProgressKind::Compacted { summarized });
                 return commit(checkpoint, state, control).await;
             }
-            if let Ok(response) = &response_result {
-                // Retain the complete response even when cleanup or validation rejects it.
-                state.pending_response = Some(response.clone());
-            }
             if is_expired(state) {
+                if let Ok(response) = response_result {
+                    // Retain the complete response even when expiry, cleanup or validation stops it.
+                    state.pending_response = Some(response);
+                }
                 return settle(
                     self,
                     checkpoint,
@@ -1555,10 +1564,13 @@ impl Definition {
                 .await;
             }
             let response = response_result?;
+            // Retain the complete response without cloning so cleanup/validation failures keep it.
+            state.pending_response = Some(response);
             cleanup
                 .map_err(|_| Error::provider("model cleanup timed out"))?
                 .map_err(provider_error)?;
-            let checked = self.validate_response(&response, state)?;
+            let checked =
+                self.validate_response(state.pending_response.as_ref().expect("set above"), state)?;
             if state
                 .usage
                 .input_tokens
@@ -1578,11 +1590,11 @@ impl Definition {
                 CheckedResponse::Final(output) => {
                     (self.validate_output)(output).map_err(Error::model_output)?;
                     let output = output.clone();
+                    let response = state.pending_response.take().expect("set above");
                     state.history.push(HistoryEntry::Exchange {
                         response,
                         results: vec![],
                     });
-                    state.pending_response = None;
                     return settle(
                         self,
                         checkpoint,
@@ -1593,7 +1605,7 @@ impl Definition {
                     .await;
                 }
                 CheckedResponse::Tools(calls) => {
-                    state.operations = calls
+                    let operations = calls
                         .iter()
                         .map(|call| {
                             let spec = self
@@ -1617,6 +1629,7 @@ impl Definition {
                             }
                         })
                         .collect();
+                    state.operations = operations;
                     state.phase = Phase::Tools;
                     commit(checkpoint, state, control).await
                 }
@@ -1694,27 +1707,56 @@ impl Definition {
                 if tools.len() > state.limits.max_tool_calls as usize {
                     return Err(Error::model_output("tool batch exceeds call limit"));
                 }
-                let mut ids: HashSet<&str> = state
+                let prior_calls: usize = state
                     .history
                     .iter()
-                    .filter_map(|entry| match entry {
-                        HistoryEntry::Exchange { response, .. } => {
-                            Some(response.tools.iter().map(|call| call.id.as_str()))
-                        }
-                        _ => None,
+                    .map(|entry| match entry {
+                        HistoryEntry::Exchange { response, .. } => response.tools.len(),
+                        _ => 0,
                     })
-                    .flatten()
-                    .collect();
-                for call in tools {
-                    if call.id.is_empty() || call.id.len() > 256 || !ids.insert(call.id.as_str()) {
-                        return Err(Error::model_output(
-                            "tool call IDs must be unique and 1..256 bytes",
-                        ));
+                    .sum();
+                if prior_calls + tools.len() <= 16 {
+                    for (index, call) in tools.iter().enumerate() {
+                        if call.id.is_empty()
+                            || call.id.len() > 256
+                            || tools[..index].iter().any(|prev| prev.id == call.id)
+                            || state.history.iter().any(|entry| match entry {
+                                HistoryEntry::Exchange { response, .. } => {
+                                    response.tools.iter().any(|prev| prev.id == call.id)
+                                }
+                                _ => false,
+                            })
+                        {
+                            return Err(Error::model_output(
+                                "tool call IDs must be unique and 1..256 bytes",
+                            ));
+                        }
+                        let Some(work) = self.work(&call.name) else {
+                            return Err(Error::model_output(format!("unknown tool {}", call.name)));
+                        };
+                        work.validate(&call.arguments)?;
                     }
-                    let Some(work) = self.work(&call.name) else {
-                        return Err(Error::model_output(format!("unknown tool {}", call.name)));
-                    };
-                    work.validate(&call.arguments)?;
+                } else {
+                    let mut ids: HashSet<&str> = HashSet::with_capacity(prior_calls + tools.len());
+                    for entry in &state.history {
+                        if let HistoryEntry::Exchange { response, .. } = entry {
+                            ids.extend(response.tools.iter().map(|call| call.id.as_str()));
+                        }
+                    }
+                    for call in tools {
+                        if call.id.is_empty()
+                            || call.id.len() > 256
+                            || !ids.insert(call.id.as_str())
+                        {
+                            return Err(Error::model_output(
+                                "tool call IDs must be unique and 1..256 bytes",
+                            ));
+                        }
+                        let Some(work) = self.work(&call.name) else {
+                            return Err(Error::model_output(format!("unknown tool {}", call.name)));
+                        };
+                        work.validate(&call.arguments)?;
+                    }
                 }
                 Ok(CheckedResponse::Tools(tools))
             }
@@ -1727,7 +1769,7 @@ impl Definition {
         &self,
         state: &mut RunState,
         sizes: &mut Sizes,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: CommitTarget<'_>,
         control: &RunControl,
     ) -> Result<()> {
         complete_due_waits(state, checkpoint, control).await?;
@@ -1809,7 +1851,7 @@ impl Definition {
         &self,
         state: &mut RunState,
         sizes: &mut Sizes,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: CommitTarget<'_>,
         control: &RunControl,
         startable: &Startable,
     ) -> Result<()> {
@@ -1822,7 +1864,7 @@ impl Definition {
         let mut window = Window::new(reservation);
         window.resume_only = startable.resume_only;
         window.result_budget = self.result_budget(state, sizes);
-        let mut in_flight = FuturesUnordered::new();
+        let mut in_flight = None;
         loop {
             let mut admitted = if window.open {
                 self.admit(state, control, &mut window, &mut in_flight)
@@ -1830,7 +1872,8 @@ impl Definition {
             } else {
                 Vec::new()
             };
-            let closing = in_flight.is_empty() && admitted.is_empty();
+            let closing =
+                in_flight.as_ref().is_none_or(FuturesUnordered::is_empty) && admitted.is_empty();
             if closing {
                 // Nothing runs any more and nothing has an effect before the next commit, so the
                 // refund rides on the commit of the last outcome instead of a commit of its own.
@@ -1856,6 +1899,64 @@ impl Definition {
             if closing {
                 break;
             }
+            // A lone tool with nothing else running or waiting in the window runs directly without
+            // allocating a `FuturesUnordered` queue.
+            if in_flight.is_none()
+                && admitted.len() == 1
+                && matches!(admitted[0].start, Start::Tool(_))
+                && (window.next >= state.operations.len() || window.sequential)
+            {
+                let admission = admitted.pop().expect("checked len == 1");
+                let Start::Tool(tool) = admission.start else {
+                    unreachable!("checked Start::Tool above");
+                };
+                let op = &state.operations[admission.index];
+                let call = telemetry::Call::tool(state, admission.index);
+                if matches!(admission.previous, OperationStatus::Dispatched) {
+                    call.recovered(Some(&op.spec.name));
+                }
+                let max_output_bytes = window.give(state, admission.index);
+                let op = &state.operations[admission.index];
+                let context = ToolContext {
+                    run_id: state.id,
+                    call_id: op.call.id.clone(),
+                    idempotency_key: op.idempotency_key.clone(),
+                    cancel: CancellationToken::new(),
+                    max_output_bytes,
+                };
+                let span = telemetry::tool_span(op, call);
+                if !span.is_disabled() {
+                    window.spans.push((admission.index, span.clone()));
+                }
+                let work = ToolExecution {
+                    index: admission.index,
+                    tool,
+                    deadline: admission.deadline,
+                    arguments: op.call.arguments.clone(),
+                    context,
+                    control,
+                    cleanup_ms: state.limits.cleanup_timeout_ms,
+                };
+                window.running += 1;
+                let finished = telemetry::instrument(
+                    span,
+                    (work, call),
+                    |(work, _)| execute(work, Untraced),
+                    |(work, call)| {
+                        execute(
+                            work,
+                            Traced {
+                                call,
+                                cleanup: Span::none(),
+                            },
+                        )
+                    },
+                )
+                .await;
+                window.record(state, finished);
+                continue;
+            }
+            let queue = in_flight.get_or_insert_with(FuturesUnordered::new);
             for admission in admitted {
                 let op = &state.operations[admission.index];
                 let call = telemetry::Call::tool(state, admission.index);
@@ -1867,7 +1968,7 @@ impl Definition {
                     Start::Child(child) => {
                         let future =
                             self.start_child(state, &mut window, control, admission.index, child);
-                        in_flight.push(Either::Right(future));
+                        queue.push(Either::Right(future));
                         window.running += 1;
                         continue;
                     }
@@ -1894,7 +1995,7 @@ impl Definition {
                     control,
                     cleanup_ms: state.limits.cleanup_timeout_ms,
                 };
-                in_flight.push(telemetry::instrument(
+                queue.push(telemetry::instrument(
                     span,
                     (work, call),
                     |(work, _)| execute(work, Untraced),
@@ -1911,7 +2012,7 @@ impl Definition {
                 window.running += 1;
             }
             // A storage failure never drops other live children. Drain and clean all of them first.
-            match window.next(&mut in_flight).await {
+            match window.next(queue).await {
                 Some(Event::Finished(finished)) => window.record(state, finished),
                 Some(Event::Commit(request)) => {
                     subagent::commit_child(self, state, checkpoint, control, &mut window, request)
@@ -1931,7 +2032,7 @@ impl Definition {
         state: &mut RunState,
         control: &RunControl,
         window: &mut Window,
-        in_flight: &mut FuturesUnordered<F>,
+        in_flight: &mut Option<FuturesUnordered<F>>,
     ) -> Vec<Admitted> {
         let mut admitted = Vec::new();
         let slots = state
@@ -1977,7 +2078,7 @@ impl Definition {
         state: &mut RunState,
         control: &RunControl,
         window: &mut Window,
-        in_flight: &mut FuturesUnordered<F>,
+        in_flight: &mut Option<FuturesUnordered<F>>,
         index: usize,
         admitted: &[Admitted],
     ) -> Admission {
@@ -2011,47 +2112,67 @@ impl Definition {
         let Some(deadline) = window.cover(state) else {
             return Admission::Full;
         };
-        let mut finished = Vec::new();
-        let authorization = authorize_beside(
-            &*self.authorizer,
-            state,
-            &state.operations[index].call,
-            deadline,
-            control,
-            in_flight,
-            &mut finished,
-        )
-        .await;
-        for finished in finished {
-            window.record(state, finished);
-        }
-        let name = &state.operations[index].call.name;
-        if matches!(authorization, WorkOutcome::TimedOut) {
-            telemetry::Call::tool(state, index).timed_out("authorize_tool", Some(name));
-        }
-        match authorization {
-            WorkOutcome::Done(Ok(true)) => {}
-            WorkOutcome::Done(Ok(false)) => {
-                let denied = ErrorDetail::message(format!("authorization denied for {name}"));
-                window.failure = Some(Error::authorization(denied));
-                return Admission::Stop;
+        if let Some(authorizer) = &self.authorizer {
+            let mut finished = Vec::new();
+            let authorization = authorize_beside(
+                &**authorizer,
+                state,
+                &state.operations[index].call,
+                deadline,
+                control,
+                in_flight,
+                &mut finished,
+            )
+            .await;
+            for finished in finished {
+                window.record(state, finished);
             }
-            // Whatever the authorizer's error, it fails the run rather than its storage.
-            WorkOutcome::Done(Err(error)) => {
-                let failed = ErrorDetail::caused_by("authorization failed", error);
-                window.failure = Some(Error::authorization(failed));
-                return Admission::Stop;
+            let name = &state.operations[index].call.name;
+            if matches!(authorization, WorkOutcome::TimedOut) {
+                telemetry::Call::tool(state, index).timed_out("authorize_tool", Some(name));
             }
-            // Expiry settles the run once the window drains.
-            WorkOutcome::TimedOut if is_expired(state) => return Admission::Stop,
-            WorkOutcome::TimedOut => {
-                window.failure = Some(Error::authorization(ErrorDetail::message(
-                    "authorization timed out",
-                )));
-                return Admission::Stop;
+            match authorization {
+                WorkOutcome::Done(Ok(true)) => {}
+                WorkOutcome::Done(Ok(false)) => {
+                    let denied = ErrorDetail::message(format!("authorization denied for {name}"));
+                    window.failure = Some(Error::authorization(denied));
+                    return Admission::Stop;
+                }
+                // Whatever the authorizer's error, it fails the run rather than its storage.
+                WorkOutcome::Done(Err(error)) => {
+                    let failed = ErrorDetail::caused_by("authorization failed", error);
+                    window.failure = Some(Error::authorization(failed));
+                    return Admission::Stop;
+                }
+                // Expiry settles the run once the window drains.
+                WorkOutcome::TimedOut if is_expired(state) => return Admission::Stop,
+                WorkOutcome::TimedOut => {
+                    window.failure = Some(Error::authorization(ErrorDetail::message(
+                        "authorization timed out",
+                    )));
+                    return Admission::Stop;
+                }
+                WorkOutcome::Interrupted => {
+                    window.interrupted = true;
+                    return Admission::Stop;
+                }
             }
-            WorkOutcome::Interrupted => {
+        } else {
+            // Default `AllowAll`: keep the same coop yield, cancellation and deadline checks
+            // without boxing an async trait future or polling `select!`.
+            poll_fn(|cx| coop::poll_proceed(cx).map(drop)).await;
+            if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
                 window.interrupted = true;
+                return Admission::Stop;
+            }
+            if deadline <= Instant::now() {
+                telemetry::Call::tool(state, index)
+                    .timed_out("authorize_tool", Some(&state.operations[index].call.name));
+                if !is_expired(state) {
+                    window.failure = Some(Error::authorization(ErrorDetail::message(
+                        "authorization timed out",
+                    )));
+                }
                 return Admission::Stop;
             }
         }
@@ -2087,7 +2208,7 @@ impl Definition {
 /// Completes timer waits whose deadline has passed.
 async fn complete_due_waits(
     state: &mut RunState,
-    checkpoint: &dyn Checkpoint,
+    checkpoint: CommitTarget<'_>,
     control: &RunControl,
 ) -> Result<()> {
     let now = now_ms();
@@ -2117,7 +2238,7 @@ async fn complete_due_waits(
 /// one that does not is recorded as an error that tells the model how much room there is.
 async fn finish_tool_batch(
     state: &mut RunState,
-    checkpoint: &dyn Checkpoint,
+    checkpoint: CommitTarget<'_>,
     control: &RunControl,
     budget: Option<usize>,
 ) -> Result<()> {
@@ -2184,7 +2305,7 @@ async fn finish_tool_batch(
 /// Drops oldest entries after any leading compaction so the remaining JSON array fits
 /// `max_bytes`, keeping at least the leading compaction (if any) and the final entry. Returns the
 /// index of the first droppable entry (0 or 1).
-fn trim_summary_history(history: &mut Vec<HistoryEntry>, max_bytes: usize) -> usize {
+fn trim_summary_history(history: &mut Vec<&HistoryEntry>, max_bytes: usize) -> usize {
     let first = usize::from(matches!(
         history.first(),
         Some(HistoryEntry::Compaction { .. })
@@ -2195,16 +2316,16 @@ fn trim_summary_history(history: &mut Vec<HistoryEntry>, max_bytes: usize) -> us
     let last = history.len() - 1;
     let mut bytes = 2_usize
         .saturating_add(if first == 1 {
-            encoded_len(&history[0]).saturating_add(1)
+            encoded_len(history[0]).saturating_add(1)
         } else {
             0
         })
-        .saturating_add(encoded_len(&history[last]));
+        .saturating_add(encoded_len(history[last]));
     let mut keep_from = last;
     if bytes <= max_bytes {
         for index in (first..last).rev() {
             let next = bytes
-                .saturating_add(encoded_len(&history[index]))
+                .saturating_add(encoded_len(history[index]))
                 .saturating_add(1);
             if next > max_bytes {
                 break;
@@ -2639,10 +2760,7 @@ async fn execute(work: ToolExecution<'_>, mut trace: impl ExecutionTrace) -> Fin
     trace.finished(&outcome, tool.spec());
     context.cancel.cancel();
     let cleanup = trace
-        .cleanup(tokio::time::timeout(
-            Duration::from_millis(cleanup_ms),
-            tool.cleanup(context),
-        ))
+        .cleanup(timeout_work(cleanup_ms, tool.cleanup(context)))
         .await;
     trace.cleaned(&cleanup, tool.spec(), cleanup_ms);
     Finished::Tool {
@@ -2659,7 +2777,7 @@ async fn authorize_beside<F: Future<Output = Finished>>(
     call: &ToolCall,
     deadline: Instant,
     control: &RunControl,
-    in_flight: &mut FuturesUnordered<F>,
+    in_flight: &mut Option<FuturesUnordered<F>>,
     finished: &mut Vec<Finished>,
 ) -> WorkOutcome<bool> {
     let mut authorization = std::pin::pin!(run_work(
@@ -2667,6 +2785,9 @@ async fn authorize_beside<F: Future<Output = Finished>>(
         deadline,
         control
     ));
+    let Some(in_flight) = in_flight.as_mut().filter(|queue| !queue.is_empty()) else {
+        return authorization.await;
+    };
     loop {
         tokio::select! {
             outcome = &mut authorization => return outcome,
@@ -2887,33 +3008,48 @@ fn emit(state: &RunState, control: &RunControl, kind: ProgressKind) {
     }
 }
 async fn commit(
-    checkpoint: &dyn Checkpoint,
+    checkpoint: CommitTarget<'_>,
     state: &mut RunState,
     control: &RunControl,
 ) -> Result<()> {
     let span = tracing::debug_span!("commit", revision = Empty);
-    async {
-        let outcome = checkpoint
-            .commit(state)
+    match checkpoint {
+        CommitTarget::Memory => {
+            let _entered = (!span.is_disabled()).then(|| span.enter());
+            let revision = state
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Error::storage("revision counter overflowed"))?;
+            span.record("revision", revision);
+            state.revision = revision;
+            emit(state, control, ProgressKind::Committed { revision });
+            Ok(())
+        }
+        CommitTarget::Checkpoint(checkpoint) => {
+            async {
+                let outcome = checkpoint
+                    .commit(state)
+                    .await
+                    .map_err(|error| match error {
+                        Error::Stale | Error::Storage(_) | Error::Incompatible(_) => error,
+                        // Whatever else a checkpoint reports, the commit failed and the run is unchanged.
+                        error => Error::storage(error),
+                    })?;
+                span.record("revision", outcome.revision);
+                state.apply_commit(outcome)?;
+                emit(
+                    state,
+                    control,
+                    ProgressKind::Committed {
+                        revision: state.revision,
+                    },
+                );
+                Ok(())
+            }
+            .instrument(span.clone())
             .await
-            .map_err(|error| match error {
-                Error::Stale | Error::Storage(_) | Error::Incompatible(_) => error,
-                // Whatever else a checkpoint reports, the commit failed and the run is unchanged.
-                error => Error::storage(error),
-            })?;
-        span.record("revision", outcome.revision);
-        state.apply_commit(outcome)?;
-        emit(
-            state,
-            control,
-            ProgressKind::Committed {
-                revision: state.revision,
-            },
-        );
-        Ok(())
+        }
     }
-    .instrument(span.clone())
-    .await
 }
 
 impl RunState {
@@ -2957,7 +3093,7 @@ enum CheckedResponse<'a> {
 #[tracing::instrument(level = "debug", skip_all)]
 async fn settle(
     definition: &Definition,
-    checkpoint: &dyn Checkpoint,
+    checkpoint: CommitTarget<'_>,
     state: &mut RunState,
     control: &RunControl,
     settlement: Settlement,
@@ -2985,6 +3121,18 @@ enum WorkOutcome<T> {
     Done(Result<T>),
     TimedOut,
     Interrupted,
+}
+/// Bounds `future` by `timeout_ms` without registering on the Tokio timer when the future
+/// finishes on its first poll (as default no-op cleanups do).
+pub(crate) async fn timeout_work<T>(
+    timeout_ms: u64,
+    future: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, tokio::time::error::Elapsed> {
+    let mut future = pin!(future);
+    if let Poll::Ready(result) = futures::poll!(future.as_mut()) {
+        return Ok(result);
+    }
+    tokio::time::timeout(Duration::from_millis(timeout_ms), future).await
 }
 async fn run_work<T>(
     future: impl std::future::Future<Output = Result<T>>,
@@ -3237,7 +3385,46 @@ mod telemetry_tests {
                 run_work(unstarted(), later, &control).await,
                 WorkOutcome::Interrupted
             ));
+            assert_eq!(timeout_work(1_000, async { 7_u32 }).await, Ok(7));
         });
+    }
+
+    #[test]
+    fn stream_borrowed_receives_history_without_calling_owned_stream() {
+        struct BorrowedOnly;
+        #[async_trait]
+        impl Model for BorrowedOnly {
+            async fn stream(
+                &self,
+                _: crate::ModelRequest,
+                _: CancellationToken,
+            ) -> Result<crate::ModelStream> {
+                panic!("engine should call stream_borrowed instead of cloning into stream")
+            }
+            async fn stream_borrowed(
+                &self,
+                request: ModelRequestRef<'_>,
+                _: CancellationToken,
+            ) -> Result<crate::ModelStream> {
+                assert_eq!(request.history.len(), 2);
+                assert_eq!(request.history[0], &HistoryEntry::Input(json!("earlier")));
+                assert_eq!(request.history[1], &HistoryEntry::Input(json!("now")));
+                let event = ModelEvent::Response(ModelResponse::final_output(json!("ok")));
+                Ok(Box::pin(futures::stream::iter([Ok(event)])))
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let agent = Agent::builder("borrowed", Arc::new(BorrowedOnly))
+            .build()
+            .unwrap();
+        let mut conversation =
+            Conversation::with_history(vec![HistoryEntry::Input(json!("earlier"))]);
+        let answer: Value = runtime
+            .block_on(agent.run(&mut conversation, json!("now")))
+            .unwrap();
+        assert_eq!(answer, json!("ok"));
     }
 
     #[test]
@@ -3269,22 +3456,24 @@ mod telemetry_tests {
                 }
                 let total = encoded_len(&base);
                 for max in 0..=total + 4 {
-                    let mut actual = base.clone();
+                    let mut actual: Vec<&HistoryEntry> = base.iter().collect();
                     let mut expected = base.clone();
                     let actual_first = trim_summary_history(&mut actual, max);
                     let expected_first = oracle(&mut expected, max);
                     assert_eq!(actual_first, expected_first);
                     assert_eq!(
-                        actual, expected,
+                        actual.into_iter().cloned().collect::<Vec<_>>(),
+                        expected,
                         "compaction={has_compaction} count={count} max={max}"
                     );
                 }
             }
         }
         // Linear encoding count: 100 entries dropped down to the last fits in <= 101 encodings.
-        let mut large: Vec<_> = (0..100)
+        let large_owned: Vec<_> = (0..100)
             .map(|i| HistoryEntry::Input(json!(format!("entry-{i:04}"))))
             .collect();
+        let mut large: Vec<&HistoryEntry> = large_owned.iter().collect();
         let calls = crate::context::count_encodings(|| {
             trim_summary_history(&mut large, 30);
         });

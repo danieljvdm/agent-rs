@@ -53,7 +53,9 @@ pub use engine::{
 };
 pub use error::{Error, ErrorDetail, Result};
 pub use host::{Host, HostOptions};
-pub use model::{Model, ModelConfig, ModelEvent, ModelRequest, ModelStream, ScriptedModel};
+pub use model::{
+    Model, ModelConfig, ModelEvent, ModelRequest, ModelRequestRef, ModelStream, ScriptedModel,
+};
 pub use steering::{SteeringId, SteeringInput, SteeringReceipt, SteeringStatus, SteeringStore};
 pub use store::{
     CheckpointPosition, DurableStore, HostSlot, MemoryStore, RunUpdate, StoreLease, UpdateEffect,
