@@ -849,16 +849,32 @@ fn write_delta(
 ) -> Result<Written> {
     // The one read main makes here. Only a dispatch or completion commit also asks, in the same
     // statement, whether steering is queued; `CASE` leaves every other commit's work unchanged.
-    let (stored_conversation, stored, steered): (String, i64, bool) = tx
+    let clear_error = clear_error || delta.settled;
+    let (stored_conversation, stored, steered, wake_changed, recover_changed): (
+        String,
+        i64,
+        bool,
+        bool,
+        bool,
+    ) = tx
         .prepare_cached(
             "SELECT conversation, history_len, CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM steering
-                WHERE run_id=?1 AND applied_revision IS NULL) ELSE 0 END
+                WHERE run_id=?1 AND applied_revision IS NULL) ELSE 0 END,
+                settled<>?3 OR wake_at IS NOT ?4 OR (?6 AND last_error IS NOT NULL), recover<>?5
             FROM checkpoints WHERE run_id=?1",
         )
         .map_err(Error::storage)?
-        .query_row(params![delta.id, delta.steering != Boundary::None], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        .query_row(
+            params![
+                delta.id,
+                delta.steering != Boundary::None,
+                delta.settled,
+                delta.wake_at,
+                delta.recover,
+                clear_error,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
         .optional()
         .map_err(Error::storage)?
         .ok_or(Error::NotFound)?;
@@ -879,11 +895,14 @@ fn write_delta(
         Boundary::Apply => delta.history_len + queued.len(),
         Boundary::None | Boundary::Reopen => delta.history_len,
     };
-    let changed = tx
-        .prepare_cached(
-            "UPDATE checkpoints SET revision=?4,history_len=?5,progress=?6,settled=?7,wake_at=?8,
-                recover=?9,last_error=CASE WHEN ?10 THEN NULL ELSE last_error END
-            WHERE run_id=?1 AND generation=?2 AND revision=?3 AND (?11 OR settled=0)",
+    // SQLite rewrites every index that keys or filters on a column an UPDATE names, whether or not
+    // the value changes. The discovery columns all are, and most commits change none of them or,
+    // around a tool's dispatch, only `recover`.
+    let changed = if wake_changed {
+        tx.prepare_cached(
+            "UPDATE checkpoints SET revision=?4,history_len=?5,progress=?6,settled=?8,wake_at=?9,
+                recover=?10,last_error=CASE WHEN ?11 THEN NULL ELSE last_error END
+            WHERE run_id=?1 AND generation=?2 AND revision=?3 AND (?7 OR settled=0)",
         )
         .map_err(Error::storage)?
         .execute(params![
@@ -893,13 +912,45 @@ fn write_delta(
             delta.revision,
             history_len as i64,
             delta.progress,
+            allow_settled,
             delta.settled,
             delta.wake_at,
             delta.recover,
-            clear_error || delta.settled,
+            clear_error,
+        ])
+    } else if recover_changed {
+        tx.prepare_cached(
+            "UPDATE checkpoints SET revision=?4,history_len=?5,progress=?6,recover=?8
+            WHERE run_id=?1 AND generation=?2 AND revision=?3 AND (?7 OR settled=0)",
+        )
+        .map_err(Error::storage)?
+        .execute(params![
+            delta.id,
+            expected.generation,
+            expected.revision,
+            delta.revision,
+            history_len as i64,
+            delta.progress,
+            allow_settled,
+            delta.recover,
+        ])
+    } else {
+        tx.prepare_cached(
+            "UPDATE checkpoints SET revision=?4,history_len=?5,progress=?6
+            WHERE run_id=?1 AND generation=?2 AND revision=?3 AND (?7 OR settled=0)",
+        )
+        .map_err(Error::storage)?
+        .execute(params![
+            delta.id,
+            expected.generation,
+            expected.revision,
+            delta.revision,
+            history_len as i64,
+            delta.progress,
             allow_settled,
         ])
-        .map_err(Error::storage)?;
+    }
+    .map_err(Error::storage)?;
     if changed == 0 {
         return Err(Error::Stale);
     }

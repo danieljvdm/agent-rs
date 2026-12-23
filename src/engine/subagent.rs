@@ -19,7 +19,7 @@
 //!   child is stopped; the window drains and reports the failure.
 use super::{Admission, Admitted, Definition, Event, Finished, Start, Window, Work, commit};
 use crate::children::{self, ResultMapper, error_value};
-use crate::context::encoded_len;
+use crate::context::{Sizes, encoded_len};
 use crate::{
     Agent, AttachedChild, Checkpoint, Error, HistoryEntry, ModelResponse, Operation,
     OperationStatus, ParentRun, Phase, Result, RetryPolicy, RunControl, RunId, RunState, Tool,
@@ -445,7 +445,10 @@ impl Definition {
             window.spans.push((index, span.clone()));
         }
         let future = async move {
-            let result = definition.drive(&mut working, &checkpoint, control).await;
+            let sizes = &mut Sizes::default();
+            let result = definition
+                .drive(&mut working, sizes, &checkpoint, control)
+                .await;
             Finished::Child { index, result }
         };
         if span.is_disabled() {

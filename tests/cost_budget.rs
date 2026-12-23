@@ -32,6 +32,10 @@ const SQLITE_CONTEXT_COPIES_FOUR_TOOL_ROUNDS: u64 = 1;
 const SQLITE_CONTEXT_COPIES_CLAIM_TO_SETTLEMENT: u64 = 0;
 /// Record bytes written by the same four-round run with no retained context (with headroom).
 const SQLITE_RECORD_BYTES_FOUR_TOOL_ROUNDS: u64 = 26_787;
+/// Pages the same run's transactions append to the write-ahead log, from claim to settlement
+/// (with headroom). Commits that leave a run's discovery columns alone must not name them, or
+/// SQLite rewrites their indexes too.
+const SQLITE_WAL_PAGES_FOUR_TOOL_ROUNDS: u64 = 74;
 
 // A parent that delegates once to a subagent and then answers, from `accept` to settlement.
 /// SQLite transactions (exact) when the child answers at once: claim, parent model intent and
@@ -86,25 +90,25 @@ const TOOL_SCHEDULE_VIRTUAL_MS: u64 = 310;
 
 // Heap allocations on the driving thread: (count, requested bytes), with headroom.
 /// `Agent::run` of a final-only response in an empty conversation.
-const ALLOC_RUN_EMPTY_CONVERSATION: Budget = Budget::new(32, 2_148);
+const ALLOC_RUN_EMPTY_CONVERSATION: Budget = Budget::new(31, 2_052);
 /// The same run in a conversation holding 1,024 prior entries: one copy into the run's prior
-/// context and one into the model request.
-const ALLOC_RUN_1024_PRIOR_ENTRIES: Budget = Budget::new(6_177, 1_737_272);
+/// context and one into the model request, and the size of each entry, kept for later turns.
+const ALLOC_RUN_1024_PRIOR_ENTRIES: Budget = Budget::new(6_185, 1_753_528);
 /// `Agent::run` of four rounds of one tool each in an empty conversation.
-const ALLOC_RUN_FOUR_TOOL_ROUNDS: Budget = Budget::new(430, 50_618);
+const ALLOC_RUN_FOUR_TOOL_ROUNDS: Budget = Budget::new(430, 50_970);
 /// The same workloads with a minimal enabled subscriber (see `MinimalSubscriber`).
-const ALLOC_TRACED_RUN_EMPTY: Budget = Budget::new(32, 2_148);
-const ALLOC_TRACED_RUN_FOUR_TOOL_ROUNDS: Budget = Budget::new(438, 54_138);
+const ALLOC_TRACED_RUN_EMPTY: Budget = Budget::new(31, 2_052);
+const ALLOC_TRACED_RUN_FOUR_TOOL_ROUNDS: Budget = Budget::new(438, 54_682);
 /// `Agent::drive` of a final response streamed as 64 text deltas of 16 bytes, observed through
 /// an attached progress channel that a receiver drains concurrently. Includes the scripted
 /// model's copy of each delta, so the engine itself must add no allocation per delta. Bytes
 /// include the channel's two 32-slot blocks of 72-byte `ProgressEvent`s, a per-channel cost;
 /// naming a child's parent (`parent_run_id`) took the event from 40 bytes to 64, and a second
 /// string kind (`ReasoningDelta`) cost `ProgressKind` its niche tag, taking it to 72.
-const ALLOC_STREAM_64_DELTAS_OBSERVED: Budget = Budget::new(97, 12_898);
+const ALLOC_STREAM_64_DELTAS_OBSERVED: Budget = Budget::new(98, 12_930);
 /// `Agent::run` of a final-only response for an agent with typed input and output, in an empty
 /// conversation: includes validating the input and the output against their types.
-const ALLOC_RUN_TYPED_EMPTY_CONVERSATION: Budget = Budget::new(57, 7_926);
+const ALLOC_RUN_TYPED_EMPTY_CONVERSATION: Budget = Budget::new(56, 7_830);
 /// `Agent::clone` with four typed tools (once per spawned durable run and per `accept`).
 const ALLOC_AGENT_CLONE: Budget = Budget::new(0, 0);
 /// `Agent::drive` of a settled run decoded from storage, with four typed tools: only the
@@ -163,7 +167,7 @@ const SQLITE_TRANSACTIONS_STEERED_DURING_MODEL: u64 = 6;
 const SQLITE_RECORD_BYTES_PER_STEERING: u64 = 480;
 /// `Agent::drive` of a final-only run whose history holds 16 applied steering instructions,
 /// all pinned in context.
-const ALLOC_DRIVE_16_STEERING_ENTRIES: Budget = Budget::new(32, 6_522);
+const ALLOC_DRIVE_16_STEERING_ENTRIES: Budget = Budget::new(33, 6_658);
 
 /// Allowance above a measured allocation or record-byte budget.
 const HEADROOM_PERCENT: u64 = 2;
@@ -1220,6 +1224,41 @@ mod sqlite {
             eprintln!("sqlite_transactions_{name}: {}", cost.transactions);
             assert_eq!(cost.transactions, budget, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_wal_pages_per_run() {
+        const WAL_HEADER_BYTES: u64 = 32;
+        const FRAME_BYTES: u64 = 24 + 4096;
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(directory.path().join("cost.sqlite"))
+            .await
+            .unwrap();
+        let agent = agent(4, 1);
+        let id = store
+            .accept(&agent, CONVERSATION, "measured", json!("go"), None)
+            .await
+            .unwrap();
+        // The log only grows until its first checkpoint, at 1,000 pages.
+        let pages = || {
+            let log = std::fs::metadata(directory.path().join("cost.sqlite-wal")).unwrap();
+            let frames = log.len() - WAL_HEADER_BYTES;
+            assert_eq!(frames % FRAME_BYTES, 0);
+            frames / FRAME_BYTES
+        };
+        let before = pages();
+        let mut state = store.claim(id).await.unwrap();
+        agent
+            .drive(&mut state, &store, RunControl::default())
+            .await
+            .unwrap();
+        assert_completed(&state, 4, 1);
+        let written = pages() - before;
+        eprintln!(
+            "sqlite_wal_pages_four_tool_rounds: {written} (budget {SQLITE_WAL_PAGES_FOUR_TOOL_ROUNDS})"
+        );
+        assert!(written <= with_headroom(SQLITE_WAL_PAGES_FOUR_TOOL_ROUNDS));
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

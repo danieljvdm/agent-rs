@@ -1,5 +1,5 @@
 use crate::compaction::{self, ContextWindow};
-use crate::context::{PriorContext, assemble, encoded_len, pins, suffix_start};
+use crate::context::{PriorContext, Sizes, assemble, encoded_len, pins, suffix_sizes};
 use crate::steering::Boundary;
 use crate::types::{
     STATE_VERSION, check_json_depth, check_prior_context_envelope, check_response_depth, now_ms,
@@ -18,12 +18,14 @@ use serde_json::{Value, json};
 use std::{
     any::{Any, TypeId},
     collections::{HashMap, HashSet},
-    future::Future,
+    future::{Future, poll_fn},
     marker::PhantomData,
+    pin::pin,
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{sync::mpsc, task::coop, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, field::Empty};
 
@@ -193,18 +195,32 @@ impl<I, O> Agent<I, O> {
         conversation: &[HistoryEntry],
         expires_at_ms: Option<u64>,
     ) -> Result<RunState> {
-        let accepted = self.check_acceptance(conversation_id.into(), input)?;
+        let run = self.measured_run(conversation_id.into(), input, conversation, expires_at_ms);
+        run.map(|(state, _)| state)
+    }
+    /// [`new_run`](Self::new_run), with the entry sizes it measured.
+    fn measured_run(
+        &self,
+        conversation_id: String,
+        input: Value,
+        conversation: &[HistoryEntry],
+        expires_at_ms: Option<u64>,
+    ) -> Result<(RunState, Sizes)> {
+        let accepted = self.check_acceptance(conversation_id, input)?;
         let definition = &*self.definition;
         let max_context_bytes = definition.limits.max_context_bytes;
         let suffix = match definition.context_policy {
             // Nothing is replaced, so the suffix is measured in place.
-            None => Some(&conversation[suffix_start(conversation, max_context_bytes)?..]),
+            None => {
+                let sizes = suffix_sizes(conversation, max_context_bytes)?;
+                Some((&conversation[conversation.len() - sizes.len()..], sizes))
+            }
             Some(_) => None,
         };
         let compacted = |entry: &HistoryEntry| matches!(entry, HistoryEntry::Compaction { .. });
-        let prior_context =
-            if let Some(suffix) = suffix.filter(|suffix| !suffix.iter().any(compacted)) {
-                suffix.to_vec()
+        let (prior_context, sizes) =
+            if let Some((suffix, sizes)) = suffix.filter(|(kept, _)| !kept.iter().any(compacted)) {
+                (suffix.to_vec(), Sizes::accepted(sizes))
             } else {
                 let mut prior = self.prior_context();
                 for entry in conversation.iter().rev() {
@@ -215,10 +231,10 @@ impl<I, O> Agent<I, O> {
                 if prior.is_empty() && !conversation.is_empty() {
                     return Err(Error::context("newest history group exceeds context limit"));
                 }
-                prior.into_entries()
+                (prior.into_entries(), Sizes::default())
             };
         check_prior_context_envelope(&prior_context)?;
-        Ok(self.accepted(accepted, prior_context, expires_at_ms))
+        Ok((self.accepted(accepted, prior_context, expires_at_ms), sizes))
     }
     /// Starts the prior context of a run this agent is about to accept, for a store that reads
     /// a conversation's history itself; see [`PriorContext`].
@@ -321,7 +337,10 @@ impl<I, O> Agent<I, O> {
         checkpoint: &dyn Checkpoint,
         control: RunControl,
     ) -> Result<()> {
-        self.definition.drive(state, checkpoint, control).await
+        let sizes = &mut Sizes::default();
+        self.definition
+            .drive(state, sizes, checkpoint, control)
+            .await
     }
 }
 impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
@@ -374,17 +393,29 @@ impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
             return Err(Error::ConversationBusy);
         }
         let input = into_json(input.into())?;
-        let state = self.new_run(conversation.id(), input, &conversation.history, None)?;
+        let (state, mut sizes) = self.measured_run(
+            conversation.id().to_owned(),
+            input,
+            &conversation.history,
+            None,
+        )?;
         conversation.published = Some((state.id, 0));
         conversation.last_run = Some(state);
-        self.resume_from(conversation, RunControl::default()).await
+        self.resume_from(conversation, &mut sizes, RunControl::default())
+            .await
     }
     /// Resume a retained in-memory run after resolving its wait through `last_run`. Ends as
     /// [`run`](Self::run) does.
     pub async fn resume(&self, conversation: &mut Conversation, control: RunControl) -> Result<O> {
-        self.resume_from(conversation, control).await
+        self.resume_from(conversation, &mut Sizes::default(), control)
+            .await
     }
-    async fn resume_from(&self, conversation: &mut Conversation, control: RunControl) -> Result<O> {
+    async fn resume_from(
+        &self,
+        conversation: &mut Conversation,
+        sizes: &mut Sizes,
+        control: RunControl,
+    ) -> Result<O> {
         conversation.check_owns_last_run()?;
         let state = conversation.last_run.take().ok_or(Error::NotFound)?;
         let published = match conversation.published {
@@ -414,8 +445,10 @@ impl<I: Serialize + 'static, O: DeserializeOwned> Agent<I, O> {
             published,
         };
         let result = self
+            .definition
             .drive(
                 restore.state.as_mut().expect("state held for drive"),
+                sizes,
                 &MemoryCheckpoint,
                 control,
             )
@@ -968,6 +1001,7 @@ impl Definition {
     async fn drive(
         &self,
         state: &mut RunState,
+        sizes: &mut Sizes,
         checkpoint: &dyn Checkpoint,
         control: RunControl,
     ) -> Result<()> {
@@ -1034,9 +1068,10 @@ impl Definition {
                             )
                             .await;
                         }
-                        if self.compaction_due(state) {
+                        if self.compaction_due(state, sizes) {
                             self.model_turn(
                                 state,
+                                sizes,
                                 checkpoint,
                                 &control,
                                 Turn::Compact(CompactionTrigger::Threshold),
@@ -1044,17 +1079,18 @@ impl Definition {
                             .await
                         } else {
                             match self
-                                .model_turn(state, checkpoint, &control, Turn::Chat)
+                                .model_turn(state, sizes, checkpoint, &control, Turn::Chat)
                                 .await
                             {
                                 // The provider says the turn does not fit: compact harder than
                                 // the estimate asked for, once, and make the turn again.
                                 Err(Error::ContextOverflow(_))
-                                    if !overflowed && self.can_compact(state, true) =>
+                                    if !overflowed && self.can_compact(state, sizes, true) =>
                                 {
                                     overflowed = true;
                                     self.model_turn(
                                         state,
+                                        sizes,
                                         checkpoint,
                                         &control,
                                         Turn::Compact(CompactionTrigger::ProviderOverflow),
@@ -1068,7 +1104,7 @@ impl Definition {
                             }
                         }
                     }
-                    Phase::Tools => self.tool_batch(state, checkpoint, &control).await,
+                    Phase::Tools => self.tool_batch(state, sizes, checkpoint, &control).await,
                     Phase::Settled(_) => return Ok(()),
                     Phase::ModelInFlight => {
                         return Err(Error::input("unexpected in-flight model state"));
@@ -1143,11 +1179,12 @@ impl Definition {
             + self.context_policy.as_ref().map_or(0, |(_, max)| *max)
     }
     /// The estimated prompt of the run's next model turn.
-    fn estimate(&self, state: &RunState) -> compaction::Estimate {
+    fn estimate(&self, state: &RunState, sizes: &mut Sizes) -> compaction::Estimate {
         let pinned = |entry: &HistoryEntry| self.pinned(entry);
         compaction::estimate(
             &state.prior_context,
             &state.history,
+            sizes.of(state),
             self.overhead_bytes(),
             &pinned,
         )
@@ -1156,49 +1193,51 @@ impl Definition {
         (self.context_policy.as_ref()).is_some_and(|(policy, _)| policy.pinned(entry))
     }
     /// Where a compaction of the run's context would cut, if it would cover anything.
-    fn cut(&self, state: &RunState, forced: bool) -> Option<usize> {
+    fn cut(&self, state: &RunState, sizes: &mut Sizes, forced: bool) -> Option<usize> {
         let window = self.context_window.as_ref()?;
         let pinned = |entry: &HistoryEntry| self.pinned(entry);
+        let keep_bytes = window.keep_bytes(self.estimate(state, sizes).density, forced);
         compaction::cut(
             &state.prior_context,
             &state.history,
-            window.keep_bytes(self.estimate(state).density, forced),
+            sizes.of(state),
+            keep_bytes,
             forced,
             &pinned,
         )
     }
     /// Whether a compaction could be made now: there is a window, something to cover, and a
     /// model call left for the turn after it.
-    fn can_compact(&self, state: &RunState, forced: bool) -> bool {
+    fn can_compact(&self, state: &RunState, sizes: &mut Sizes, forced: bool) -> bool {
         state
             .limits
             .max_model_calls
             .saturating_sub(state.usage.model_calls)
             >= 2
             && exhausted(state, true, 0).is_none()
-            && self.cut(state, forced).is_some()
+            && self.cut(state, sizes, forced).is_some()
     }
     /// Bytes of results the batch's exchange may record, with a context window: what the window
     /// has room for beside the instructions, tools, the batch's own calls and the entries the run
     /// always sends.
-    fn result_budget(&self, state: &RunState) -> Option<usize> {
+    fn result_budget(&self, state: &RunState, sizes: &mut Sizes) -> Option<usize> {
         let window = self.context_window.as_ref()?;
         let pinned = |entry: &HistoryEntry| self.pinned(entry);
         // The exchange being recorded becomes the latest, so the one before it is not pinned.
-        let always: usize = (0..state.history.len())
-            .filter(|&index| pins(&state.history, index, None, &pinned))
-            .map(|index| encoded_len(&state.history[index]) + 1)
+        let always: usize = (sizes.of(state).1.iter().enumerate())
+            .filter(|&(index, _)| pins(&state.history, index, None, &pinned))
+            .map(|(_, size)| size + 1)
             .sum();
         let calls = state.pending_response.as_ref().map_or(0, encoded_len);
         let fixed = self.overhead_bytes() + always + calls;
-        Some(window.exchange_bytes(self.estimate(state).density, fixed))
+        Some(window.exchange_bytes(self.estimate(state, sizes).density, fixed))
     }
     /// Whether the next turn's prompt is estimated to leave less than the window's reserve, and
     /// a compaction can be made first.
-    fn compaction_due(&self, state: &RunState) -> bool {
+    fn compaction_due(&self, state: &RunState, sizes: &mut Sizes) -> bool {
         (self.context_window.as_ref()).is_some_and(|window| {
-            self.estimate(state).conservative() >= window.compact_at()
-                && self.can_compact(state, false)
+            self.estimate(state, sizes).conservative() >= window.compact_at()
+                && self.can_compact(state, sizes, false)
         })
     }
 
@@ -1206,6 +1245,7 @@ impl Definition {
     async fn model_turn(
         &self,
         state: &mut RunState,
+        sizes: &mut Sizes,
         checkpoint: &dyn Checkpoint,
         control: &RunControl,
         turn: Turn,
@@ -1258,11 +1298,16 @@ impl Definition {
                     let window = self
                         .context_window
                         .as_ref()
-                        .map(|window| (window, self.estimate(state)));
+                        .map(|window| (window, self.estimate(state, sizes)));
                     // Assemble context after the dispatch checkpoint and inside the operation's
                     // deadline, so the checkpoint can contribute history and preparation is bounded.
-                    let (mut history, derived_context, derived_bytes) =
-                        assemble(state, self.context_policy.as_ref(), &operation_cancel).await?;
+                    let (mut history, derived_context, derived_bytes) = assemble(
+                        state,
+                        sizes,
+                        self.context_policy.as_ref(),
+                        &operation_cancel,
+                    )
+                    .await?;
                     let unused_derived = self
                         .context_policy
                         .as_ref()
@@ -1274,7 +1319,7 @@ impl Definition {
                     let summary = match (turn, window) {
                         (Turn::Compact(trigger), Some((window, estimate))) => {
                             let forced = trigger.is_forced();
-                            let floor = (self.cut(state, forced))
+                            let floor = (self.cut(state, sizes, forced))
                                 .ok_or_else(|| Error::context("nothing is left to compact"))?;
                             let kept = (state.prior_context.iter().chain(&state.history))
                                 .skip(floor)
@@ -1478,7 +1523,7 @@ impl Definition {
                     .map_err(|_| Error::provider("model cleanup timed out"))?
                     .map_err(provider_error)?;
                 let summarized =
-                    self.record_compaction(state, trigger.is_forced(), response_result)?;
+                    self.record_compaction(state, sizes, trigger.is_forced(), response_result)?;
                 span.record("summarized", summarized);
                 if (state.usage.input_tokens).saturating_add(state.usage.output_tokens)
                     > state.limits.max_tokens
@@ -1609,12 +1654,13 @@ impl Definition {
     fn record_compaction(
         &self,
         state: &mut RunState,
+        sizes: &mut Sizes,
         forced: bool,
         response: Result<ModelResponse>,
     ) -> Result<bool> {
         let window = (self.context_window.as_ref())
             .ok_or_else(|| Error::context("compaction needs a context window"))?;
-        let floor = (self.cut(state, forced))
+        let floor = (self.cut(state, sizes, forced))
             .ok_or_else(|| Error::context("nothing is left to compact"))?;
         let (prior, history) = (&state.prior_context, &state.history);
         let answer = match response {
@@ -1680,6 +1726,7 @@ impl Definition {
     async fn tool_batch(
         &self,
         state: &mut RunState,
+        sizes: &mut Sizes,
         checkpoint: &dyn Checkpoint,
         control: &RunControl,
     ) -> Result<()> {
@@ -1724,7 +1771,7 @@ impl Definition {
                 )
                 .await;
             }
-            self.tool_window(state, checkpoint, control, &startable)
+            self.tool_window(state, sizes, checkpoint, control, &startable)
                 .await?;
             if is_expired(state) {
                 return settle(
@@ -1742,7 +1789,7 @@ impl Definition {
                 return Ok(());
             }
         }
-        let budget = self.result_budget(state);
+        let budget = self.result_budget(state, sizes);
         finish_tool_batch(state, checkpoint, control, budget).await
     }
     /// Runs runnable operations in declaration order through a sliding window of at most
@@ -1761,6 +1808,7 @@ impl Definition {
     async fn tool_window(
         &self,
         state: &mut RunState,
+        sizes: &mut Sizes,
         checkpoint: &dyn Checkpoint,
         control: &RunControl,
         startable: &Startable,
@@ -1773,7 +1821,7 @@ impl Definition {
         }
         let mut window = Window::new(reservation);
         window.resume_only = startable.resume_only;
-        window.result_budget = self.result_budget(state);
+        window.result_budget = self.result_budget(state, sizes);
         let mut in_flight = FuturesUnordered::new();
         loop {
             let mut admitted = if window.open {
@@ -2943,6 +2991,20 @@ async fn run_work<T>(
     deadline: Instant,
     control: &RunControl,
 ) -> WorkOutcome<T> {
+    // As `select!` does: a task that is out of budget yields before it starts more work.
+    poll_fn(|cx| coop::poll_proceed(cx).map(drop)).await;
+    if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
+        return WorkOutcome::Interrupted;
+    }
+    if deadline <= Instant::now() {
+        return WorkOutcome::TimedOut;
+    }
+    // Most in-process work is ready at its first poll, and then never registers for cancellation
+    // or with the timer.
+    let mut future = pin!(future);
+    if let Poll::Ready(result) = futures::poll!(future.as_mut()) {
+        return WorkOutcome::Done(result);
+    }
     tokio::select! { biased;
         _ = control.cancel.cancelled() => WorkOutcome::Interrupted,
         _ = control.shutdown.cancelled() => WorkOutcome::Interrupted,
@@ -3113,6 +3175,69 @@ mod telemetry_tests {
                 "prior entries {n}: expected no prompt-estimation pass, got {count} encodings"
             );
         }
+    }
+
+    #[test]
+    fn a_run_measures_each_prior_entry_once_however_many_turns_it_takes() {
+        const ROUNDS: usize = 4;
+        let encodings = |prior: usize| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let mut responses: Vec<_> = (0..ROUNDS)
+                .map(|round| {
+                    ModelResponse::tools(vec![ToolCall {
+                        id: format!("call-{round}"),
+                        name: "echo".into(),
+                        arguments: json!(null),
+                    }])
+                })
+                .collect();
+            responses.push(ModelResponse::final_output(json!("done")));
+            let echo = crate::typed_tool::<Value, Value, _, _>(
+                ToolSpec::new("echo", "1").with_retry(RetryPolicy::ReadOnly),
+                |value, _| async move { Ok(ToolOutput::Complete(value)) },
+            );
+            let agent = Agent::builder("test", Arc::new(crate::ScriptedModel::new(responses)))
+                .tools(vec![echo])
+                .build()
+                .unwrap();
+            let prior = vec![HistoryEntry::Input(json!("earlier")); prior];
+            let mut conversation = Conversation::with_history(prior);
+            crate::context::count_encodings(|| {
+                let _: Value = runtime
+                    .block_on(agent.run(&mut conversation, json!("go")))
+                    .unwrap();
+            })
+        };
+        assert_eq!(encodings(300) - encodings(100), 200);
+    }
+
+    #[test]
+    fn ready_work_never_reaches_the_timer_and_a_stop_wins_before_work_starts() {
+        // This runtime has no timer, so registering with one would panic.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let unstarted = || poll_fn(|_| -> Poll<Result<()>> { panic!("work was started") });
+            let later = Instant::now() + Duration::from_secs(60);
+            let control = RunControl::default();
+            assert!(matches!(
+                run_work(async { Ok(1) }, later, &control).await,
+                WorkOutcome::Done(Ok(1))
+            ));
+            assert!(matches!(
+                run_work(unstarted(), Instant::now(), &control).await,
+                WorkOutcome::TimedOut
+            ));
+            control.cancel.cancel();
+            assert!(matches!(
+                run_work(unstarted(), later, &control).await,
+                WorkOutcome::Interrupted
+            ));
+        });
     }
 
     #[test]
