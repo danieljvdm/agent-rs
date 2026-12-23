@@ -181,6 +181,10 @@ impl io::Write for Counter {
         self.0 += bytes.len();
         Ok(bytes.len())
     }
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0 += bytes.len();
+        Ok(())
+    }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -195,6 +199,36 @@ pub(crate) fn encoded_len<T: Serialize + ?Sized>(value: &T) -> usize {
     let mut counter = Counter(0);
     serde_json::to_writer(&mut counter, value).expect("JSON values always encode");
     counter.0
+}
+
+/// Encoded sizes of a run's context, kept for as long as one execution drives the run.
+///
+/// Every turn needs the size of every entry, to select what it sends and to estimate the prompt.
+/// Recorded entries never change and history only grows, so each is measured once.
+#[derive(Default)]
+pub(crate) struct Sizes {
+    prior: Vec<usize>,
+    history: Vec<usize>,
+}
+impl Sizes {
+    /// Starts from the sizes acceptance measured for the run's `prior_context`.
+    pub(crate) fn accepted(prior: Vec<usize>) -> Self {
+        Self {
+            prior,
+            history: Vec::new(),
+        }
+    }
+    /// Sizes of `prior_context` and `history`, measuring entries recorded since the last call.
+    pub(crate) fn of(&mut self, state: &RunState) -> (&[usize], &[usize]) {
+        fn extend(sizes: &mut Vec<usize>, entries: &[HistoryEntry]) {
+            debug_assert!(sizes.len() <= entries.len(), "recorded history only grows");
+            sizes.truncate(entries.len());
+            sizes.extend(entries[sizes.len()..].iter().map(encoded_len));
+        }
+        extend(&mut self.prior, &state.prior_context);
+        extend(&mut self.history, &state.history);
+        (&self.prior, &self.history)
+    }
 }
 
 /// The encoded size of a JSON array as entries are added to it.
@@ -214,11 +248,12 @@ impl Window {
             entries: 0,
         })
     }
-    /// Adds the entry if the array still fits; separators count once per added entry.
-    fn add(&mut self, entry: &HistoryEntry) -> bool {
+    /// Adds an entry of `size` encoded bytes if the array still fits; separators count once per
+    /// added entry.
+    fn add(&mut self, size: usize) -> bool {
         let next = self
             .bytes
-            .saturating_add(encoded_len(entry))
+            .saturating_add(size)
             .saturating_add(usize::from(self.entries > 0));
         if next > self.max {
             return false;
@@ -229,20 +264,23 @@ impl Window {
     }
 }
 
-/// Start of the longest suffix whose encoded array fits. The newest entry must fit.
-pub(crate) fn suffix_start(history: &[HistoryEntry], max_bytes: usize) -> Result<usize> {
+/// Encoded sizes of the entries of the longest suffix whose encoded array fits, oldest first. The
+/// newest entry must fit.
+pub(crate) fn suffix_sizes(history: &[HistoryEntry], max_bytes: usize) -> Result<Vec<usize>> {
     let mut window = Window::new(max_bytes)?;
-    let mut start = history.len();
-    for (index, entry) in history.iter().enumerate().rev() {
-        if !window.add(entry) {
-            if start == history.len() {
+    let mut sizes = Vec::new();
+    for entry in history.iter().rev() {
+        let size = encoded_len(entry);
+        if !window.add(size) {
+            if sizes.is_empty() {
                 return Err(Error::context("newest history group exceeds context limit"));
             }
             break;
         }
-        start = index;
+        sizes.push(size);
     }
-    Ok(start)
+    sizes.reverse();
+    Ok(sizes)
 }
 
 /// The prior context of a run an agent is about to accept, started with
@@ -321,7 +359,7 @@ impl<'a> PriorContext<'a> {
         }
         // A run's history starts with its input, so entries older than it are a run further back.
         self.runs += usize::from(matches!(entry, HistoryEntry::Input(_)));
-        if self.window.add(&entry) {
+        if self.window.add(encoded_len(&entry)) {
             self.entries.push(entry);
         } else {
             self.full = true;
@@ -395,6 +433,7 @@ pub(crate) fn latest_exchange(history: &[HistoryEntry]) -> Option<usize> {
 fn select_history(
     prior: &[HistoryEntry],
     history: &[HistoryEntry],
+    (prior_sizes, history_sizes): (&[usize], &[usize]),
     max_bytes: usize,
     derived: &mut Vec<Value>,
     max_derived_bytes: usize,
@@ -404,18 +443,18 @@ fn select_history(
     let is_pinned = |index: usize| pins(history, index, latest_exchange, &pinned);
     let compacted = compacted(prior, history);
     let summary = compacted.map(|compacted| match compacted.at.checked_sub(prior.len()) {
-        Some(index) => &history[index],
-        None => &prior[compacted.at],
+        Some(index) => (&history[index], history_sizes[index]),
+        None => (&prior[compacted.at], prior_sizes[compacted.at]),
     });
     let mut window = Window::new(max_bytes)?;
     let too_large = || Error::context("current input and pinned history exceed context limit");
-    if let Some(summary) = summary
-        && !window.add(summary)
+    if let Some((_, size)) = summary
+        && !window.add(size)
     {
         return Err(too_large());
     }
-    for (index, entry) in history.iter().enumerate() {
-        if is_pinned(index) && !window.add(entry) {
+    for (index, &size) in history_sizes.iter().enumerate() {
+        if is_pinned(index) && !window.add(size) {
             return Err(too_large());
         }
     }
@@ -428,21 +467,23 @@ fn select_history(
     let mut prior_start = prior.len();
     'fill: {
         for index in (cut..history.len()).rev() {
-            let entry = &history[index];
-            if !is_pinned(index) && !is_compaction(entry) && !window.add(entry) {
+            if !is_pinned(index)
+                && !is_compaction(&history[index])
+                && !window.add(history_sizes[index])
+            {
                 cut = index + 1;
                 break 'fill;
             }
         }
         for index in (floor.min(prior.len())..prior.len()).rev() {
-            if !is_compaction(&prior[index]) && !window.add(&prior[index]) {
+            if !is_compaction(&prior[index]) && !window.add(prior_sizes[index]) {
                 break 'fill;
             }
             prior_start = index;
         }
     }
     let mut selected = Vec::with_capacity(window.entries);
-    selected.extend(summary.cloned());
+    selected.extend(summary.map(|(entry, _)| entry.clone()));
     let optional = prior[prior_start..].iter().chain(
         (history.iter().enumerate())
             .filter(|&(index, _)| index >= cut || is_pinned(index))
@@ -482,6 +523,7 @@ fn fit_derived(items: &mut Vec<Value>, cap: usize, room: usize) -> usize {
 #[tracing::instrument(name = "assemble_context", level = "debug", skip_all)]
 pub(crate) async fn assemble(
     state: &RunState,
+    sizes: &mut Sizes,
     policy: Option<&(Arc<dyn ContextPolicy>, usize)>,
     cancel: &CancellationToken,
 ) -> Result<(Vec<HistoryEntry>, Vec<Value>, usize)> {
@@ -491,8 +533,15 @@ pub(crate) async fn assemble(
         state.limits.max_context_bytes,
     );
     let Some((policy, max_derived_bytes)) = policy else {
-        let (history, _) =
-            select_history(prior, history, max_bytes, &mut Vec::new(), 0, |_| false)?;
+        let (history, _) = select_history(
+            prior,
+            history,
+            sizes.of(state),
+            max_bytes,
+            &mut Vec::new(),
+            0,
+            |_| false,
+        )?;
         return Ok((history, Vec::new(), 0));
     };
     let mut derived = policy
@@ -509,6 +558,7 @@ pub(crate) async fn assemble(
     let (history, derived_bytes) = select_history(
         prior,
         history,
+        sizes.of(state),
         max_bytes,
         &mut derived,
         *max_derived_bytes,
@@ -583,12 +633,23 @@ mod tests {
                 let prior: Vec<_> = (0..prior_len).map(|n| entry(n % 2 == 1)).collect();
                 let history: Vec<_> = (0..=exchanges).map(|n| entry(n > 0)).collect();
                 let total = encoded_len(&prior) + encoded_len(&history);
+                let sizes = |entries: &[HistoryEntry]| -> Vec<_> {
+                    entries.iter().map(encoded_len).collect()
+                };
+                let (prior_sizes, history_sizes) = (sizes(&prior), sizes(&history));
                 for max in 0..total + 4 {
                     let expected = previous(&prior, &history, max).ok();
-                    let actual =
-                        select_history(&prior, &history, max, &mut Vec::new(), 0, |_| false)
-                            .ok()
-                            .map(|(selected, _)| selected);
+                    let actual = select_history(
+                        &prior,
+                        &history,
+                        (&prior_sizes, &history_sizes),
+                        max,
+                        &mut Vec::new(),
+                        0,
+                        |_| false,
+                    )
+                    .ok()
+                    .map(|(selected, _)| selected);
                     assert_eq!(
                         actual, expected,
                         "prior {prior_len}, exchanges {exchanges}, max {max}"

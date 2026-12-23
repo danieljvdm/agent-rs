@@ -289,6 +289,7 @@ impl Estimate {
 pub(crate) fn estimate(
     prior: &[HistoryEntry],
     history: &[HistoryEntry],
+    (prior_sizes, history_sizes): (&[usize], &[usize]),
     overhead: usize,
     pinned: &impl Fn(&HistoryEntry) -> bool,
 ) -> Estimate {
@@ -311,7 +312,8 @@ pub(crate) fn estimate(
     let latest_exchange = latest_exchange(history);
     // Bytes sent before the anchor's response, and bytes recorded from it on.
     let (mut before, mut since) = (overhead, 0);
-    for (index, entry) in prior.iter().chain(history).enumerate() {
+    let sizes = prior_sizes.iter().chain(history_sizes);
+    for (index, (entry, size)) in prior.iter().chain(history).zip(sizes).enumerate() {
         let own = index.checked_sub(prior.len());
         let send = match entry {
             HistoryEntry::Compaction { .. } => compacted.is_some_and(|c| c.at == index),
@@ -327,8 +329,8 @@ pub(crate) fn estimate(
             (Some((anchor, _)), HistoryEntry::Exchange { results, .. }) if index == anchor => {
                 since += encoded_len(results);
             }
-            (Some((anchor, _)), _) if index > anchor => since += encoded_len(entry) + 1,
-            _ => before += encoded_len(entry) + 1,
+            (Some((anchor, _)), _) if index > anchor => since += size + 1,
+            _ => before += size + 1,
         }
     }
     match anchor {
@@ -370,25 +372,25 @@ pub(crate) fn estimate(
 pub(crate) fn cut(
     prior: &[HistoryEntry],
     history: &[HistoryEntry],
+    (prior_sizes, history_sizes): (&[usize], &[usize]),
     keep_bytes: usize,
     forced: bool,
     pinned: &impl Fn(&HistoryEntry) -> bool,
 ) -> Option<usize> {
     let total = prior.len() + history.len();
     let entry = |index: usize| match index.checked_sub(prior.len()) {
-        Some(own) => &history[own],
-        None => &prior[index],
+        Some(own) => (&history[own], history_sizes[own] + 1),
+        None => (&prior[index], prior_sizes[index] + 1),
     };
     let covered = compacted(prior, history).map_or(0, |compacted| compacted.floor);
     let latest_exchange = latest_exchange(history);
     let required = latest_exchange.map_or(total.saturating_sub(1), |own| prior.len() + own);
     let (mut kept, mut floor) = (0_usize, total);
     for index in (covered..total).rev() {
-        let entry = entry(index);
+        let (entry, size) = entry(index);
         if matches!(entry, HistoryEntry::Compaction { .. }) {
             continue;
         }
-        let size = encoded_len(entry) + 1;
         if index < required && kept + size > keep_bytes {
             break;
         }
@@ -398,10 +400,10 @@ pub(crate) fn cut(
     let freed: usize = (covered..floor)
         .filter(|&index| {
             let own = index.checked_sub(prior.len());
-            !matches!(entry(index), HistoryEntry::Compaction { .. })
+            !matches!(entry(index).0, HistoryEntry::Compaction { .. })
                 && !own.is_some_and(|own| pins(history, own, latest_exchange, pinned))
         })
-        .map(|index| encoded_len(entry(index)) + 1)
+        .map(|index| entry(index).1)
         .sum();
     let enough = if forced {
         freed > 0
