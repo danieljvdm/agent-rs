@@ -141,6 +141,7 @@ async fn serve(agent: Agent) -> agent_rs::Result<()> {
 | `mcp` | | `mcp::McpClient`: tools from an MCP server over stdio |
 | `google-calendar` | | `google_calendar::GoogleCalendar`: calendar reads and reminders as tools |
 | `codemode` | | `codemode::CodeMode`: one tool whose JavaScript calls the agent's other tools, run in QuickJS in-process or in a subprocess (`agent-rs-quickjs`) |
+| `skills` | | `skills::{Skill, Skills}`: Agent Skills (`SKILL.md`) loading, `<available_skills>` catalog rendering, and the `read_skill` tool |
 
 With `default-features = false` the crate is the engine, the host and `MemoryStore`.
 
@@ -152,6 +153,7 @@ With `default-features = false` the crate is the engine, the host and `MemorySto
 - **Context.** A `ContextPolicy` pins history entries, adds derived context to each model call, and replaces earlier runs' tool results with compact references. [Memory](https://github.com/danieljvdm/agent-rs/blob/main/docs/memory.md) is the built-in policy. A [`ContextWindow`](https://github.com/danieljvdm/agent-rs/blob/main/docs/context-compaction.md) keeps a conversation inside the model's window by compacting it into a summary, tells each tool call how much room its result has and refuses one that does not fit, and retries a turn the provider rejects as too large.
 - **Subagents.** `AgentBuilder::subagents` lets the model delegate to child agents as tools. See [attached subagents](https://github.com/danieljvdm/agent-rs/blob/main/docs/attached-subagents.md).
 - **Code mode.** `codemode::CodeMode` gives the model one tool that runs a script calling other tools, each call durable as it happens. See [code mode](https://github.com/danieljvdm/agent-rs/blob/main/docs/codemode.md).
+- **Skills.** `skills::{Skill, Skills}` loads `SKILL.md` bundles for progressive discovery (`read_skill`), always-on preload, or per-run and steering injection. See [skills](https://github.com/danieljvdm/agent-rs/blob/main/docs/skills.md).
 - **Steering.** `Host::steer` adds an instruction to a run that is already going. See [steering](https://github.com/danieljvdm/agent-rs/blob/main/docs/steering.md).
 - **Automations.** `Host::fire_automations` starts runs on an interval. See [automations](https://github.com/danieljvdm/agent-rs/blob/main/docs/automation.md).
 - **Progress.** `HostOptions::with_events` streams best-effort `ProgressEvent`s; a full channel drops events and never blocks a run.

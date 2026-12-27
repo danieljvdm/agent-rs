@@ -54,6 +54,8 @@ use agent_rs::openai::cost_probe::{Api, decode, request_body};
 use agent_rs::postgres::{
     Config, NoTls, PostgresOptions, PostgresStore, StoreMetrics as PostgresStoreMetrics,
 };
+#[cfg(feature = "skills")]
+use agent_rs::skills::{Skill, Skills};
 #[cfg(feature = "sqlite")]
 use agent_rs::sqlite::{SqliteKey, SqliteOptions, SqliteStore, StoreMetrics};
 // Optional memory, behind its feature.
