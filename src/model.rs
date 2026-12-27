@@ -304,3 +304,13 @@ pub(crate) fn takes_any_text(schema: &Value) -> bool {
             })
     })
 }
+
+/// Whether `schema` accepts an unconstrained plain-text answer (`true`, `{}`, or a bare string
+/// schema), matching [`crate::openai::LlamaModel`]'s grammar-free text mode.
+pub(crate) fn accepts_plain_text(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(true) => true,
+        Value::Object(fields) if fields.is_empty() => true,
+        schema => takes_any_text(schema),
+    }
+}

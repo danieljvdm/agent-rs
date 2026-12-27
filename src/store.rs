@@ -295,7 +295,6 @@ pub(crate) fn json_str_eq(a: &str, b: &str) -> Result<bool> {
 
 /// Serializes `value` with object keys sorted lexicographically, matching `serde_json`'s default
 /// output byte-for-byte even when `serde_json/preserve_order` is unified into the build.
-#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub(crate) fn canonical_json(value: &Value) -> std::result::Result<String, serde_json::Error> {
     struct Canonical<'a>(&'a Value);
     impl serde::Serialize for Canonical<'_> {

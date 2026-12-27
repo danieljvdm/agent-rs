@@ -32,6 +32,7 @@ mod model;
 pub mod openai;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+mod skill;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 mod steering;
@@ -56,6 +57,7 @@ pub use host::{Host, HostOptions};
 pub use model::{
     Model, ModelConfig, ModelEvent, ModelRequest, ModelRequestRef, ModelStream, ScriptedModel,
 };
+pub use skill::{Skill, SkillFile, SkillFrontmatter, SkillRequest, Skills};
 pub use steering::{SteeringId, SteeringInput, SteeringReceipt, SteeringStatus, SteeringStore};
 pub use store::{
     CheckpointPosition, DurableStore, HostSlot, MemoryStore, RunUpdate, StoreLease, UpdateEffect,

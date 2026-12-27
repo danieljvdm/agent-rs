@@ -216,7 +216,7 @@ Rules:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Density(u64);
 impl Density {
-    const DEFAULT: Self = Self(3_000);
+    pub(crate) const DEFAULT: Self = Self(3_000);
     const DENSEST: u64 = 1_500;
     /// The density of a prompt of `bytes` that the provider counted as `tokens`, no sparser
     /// than the default: what comes next is more often tool results than prose.
@@ -281,16 +281,17 @@ impl Estimate {
 
 /// Estimates the prompt of the run's next model turn.
 ///
-/// The conversation's latest exchange since its latest compaction says what its prompt and answer
-/// really came to, if the provider reported usage: only what was recorded after it is estimated
-/// from bytes, at the density that prompt had. Otherwise everything is estimated at the default
-/// density: `overhead` bytes of instructions, tools, output schema and derived-context cap, and
-/// the context the turn would send.
+/// The conversation's latest exchange since its latest compaction (and at or after
+/// `min_anchor_index`) says what its prompt and answer really came to, if the provider reported
+/// usage: only what was recorded after it is estimated from bytes, at the density that prompt had.
+/// Otherwise everything is estimated at the default density: `overhead` bytes of instructions,
+/// tools, output schema and derived-context cap, and the context the turn would send.
 pub(crate) fn estimate(
     prior: &[HistoryEntry],
     history: &[HistoryEntry],
     (prior_sizes, history_sizes): (&[usize], &[usize]),
     overhead: usize,
+    min_anchor_index: usize,
     pinned: &impl Fn(&HistoryEntry) -> bool,
 ) -> Estimate {
     // The exchange whose usage anchors the estimate, by its index in `prior ++ history`.
@@ -300,7 +301,9 @@ pub(crate) fn estimate(
         .rev()
         .map(|(index, entry)| (prior.len() + index, entry))
         .chain(prior.iter().enumerate().rev())
-        .take_while(|(_, entry)| !matches!(entry, HistoryEntry::Compaction { .. }))
+        .take_while(|(index, entry)| {
+            *index >= min_anchor_index && !matches!(entry, HistoryEntry::Compaction { .. })
+        })
         .find_map(|(index, entry)| match entry {
             HistoryEntry::Exchange { response, .. } if response.usage.input > 0 => {
                 Some((index, &response.usage))

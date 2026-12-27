@@ -7,8 +7,8 @@
 use agent_rs::{
     Agent, AgentBuilder, AllowAll, Authorizer, Checkpoint, CommitEffect, CommitOutcome,
     ContextPolicy, ContextRequest, Conversation, MemoryCheckpoint, Model, ModelConfig, ModelEvent,
-    ModelRequest, ModelStream, RunControl, ScriptedModel, Tool, ToolContext, ToolOutput,
-    typed_tool,
+    ModelRequest, ModelStream, RunControl, ScriptedModel, Skill, SkillFile, SkillFrontmatter,
+    SkillRequest, Skills, Tool, ToolContext, ToolOutput, typed_tool,
 };
 // Attached subagents and the children they record.
 use agent_rs::{AttachedChild, ChildOutcome, ChildResult, ParentRun, Subagent};

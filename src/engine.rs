@@ -1,5 +1,8 @@
 use crate::compaction::{self, ContextWindow};
-use crate::context::{PriorContext, Sizes, assemble, encoded_len, pins, suffix_sizes};
+use crate::context::{
+    PriorContext, Sizes, assemble, compacted, encoded_len, pins, select_history, suffix_sizes,
+};
+use crate::skill::{SkillRuntimeContext, TurnSkills};
 use crate::steering::Boundary;
 use crate::types::{
     STATE_VERSION, check_json_depth, check_prior_context_envelope, check_response_depth, now_ms,
@@ -7,8 +10,8 @@ use crate::types::{
 use crate::{
     Authorizer, ContextPolicy, Error, ErrorDetail, Execution, HistoryEntry, Limits, Model,
     ModelConfig, ModelEvent, ModelRequestRef, ModelResponse, Operation, OperationStatus, Phase,
-    ProgressEvent, ProgressKind, Result, RetryPolicy, RunId, RunState, Settlement, StopReason,
-    Tool, ToolCall, ToolContext, ToolOutput, ToolResult, ToolSpec, Usage, WaitRequest,
+    ProgressEvent, ProgressKind, Result, RetryPolicy, RunId, RunState, Settlement, Skills,
+    StopReason, Tool, ToolCall, ToolContext, ToolOutput, ToolResult, ToolSpec, Usage, WaitRequest,
 };
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -17,7 +20,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     any::{Any, TypeId},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     future::{Future, poll_fn},
     marker::PhantomData,
     pin::pin,
@@ -130,6 +133,8 @@ struct Definition {
     context_policy: Option<(Arc<dyn ContextPolicy>, usize)>,
     /// The model's context window, if the agent compacts conversations to stay inside it.
     context_window: Option<ContextWindow>,
+    /// Agent Skills catalog and deterministic activation rules, if configured.
+    skills: Option<Skills>,
     /// Computed once from the fields above by [`Definition::compose_binding`], shared by every
     /// run this agent accepts, and compared with each run `drive` resumes.
     binding: Arc<Value>,
@@ -163,6 +168,7 @@ impl Agent {
             context_policy: None,
             context_window: None,
             subagents: None,
+            skills: None,
             types: PhantomData,
         }
     }
@@ -493,6 +499,9 @@ impl Definition {
         if let Some(subagents) = &self.subagents {
             binding["subagents"] = subagents.binding();
         }
+        if let Some(skills) = &self.skills {
+            binding["skills"] = skills.binding();
+        }
         binding
     }
     /// What the model's call of `name` runs: the one place an operation is classified.
@@ -569,6 +578,7 @@ pub struct AgentBuilder<I = Value, O = Value> {
     context_policy: Option<(Arc<dyn ContextPolicy>, usize)>,
     context_window: Option<ContextWindow>,
     subagents: Option<(usize, Vec<Subagent>)>,
+    skills: Option<Skills>,
     types: PhantomData<fn(I) -> O>,
 }
 impl<I, O> AgentBuilder<I, O> {
@@ -633,6 +643,14 @@ impl<I, O> AgentBuilder<I, O> {
         self.subagents = Some((max_parallel, subagents.into_iter().collect()));
         self
     }
+    /// Attaches an Agent Skills catalog; see [`Skills`]. Preloaded skills are rendered into the
+    /// agent's static instructions, on-demand skills are advertised in `<available_skills>` with
+    /// an in-memory reader tool, and deterministic rules or slash commands activate skills per
+    /// run. Replaces any skills set before.
+    pub fn skills(mut self, skills: Skills) -> Self {
+        self.skills = Some(skills);
+        self
+    }
     /// Names the input type. The agent publishes its JSON schema and rejects input that does not
     /// deserialize as `T`.
     pub fn input<T>(self) -> AgentBuilder<T, O> {
@@ -655,6 +673,7 @@ impl<I, O> AgentBuilder<I, O> {
             context_policy: self.context_policy,
             context_window: self.context_window,
             subagents: self.subagents,
+            skills: self.skills,
             types: PhantomData,
         }
     }
@@ -674,15 +693,16 @@ where
     pub fn build(self) -> Result<Agent<I, O>> {
         let Self {
             id,
-            instructions,
+            mut instructions,
             model,
             config,
-            tools,
+            mut tools,
             limits,
             authorizer,
             context_policy,
             context_window,
             subagents,
+            skills,
             types: _,
         } = self;
         if id.is_empty() || id.len() > 256 {
@@ -701,6 +721,22 @@ where
             return Err(Error::config(
                 "parallelism, byte limits, and timeouts must be positive",
             ));
+        }
+        let input_schema = serde_json::to_value(schema_for!(I)).expect("schema serialization");
+        let output_schema =
+            Arc::new(serde_json::to_value(schema_for!(O)).expect("schema serialization"));
+        if let Some(skills) = &skills {
+            instructions = skills.validate_and_render_static(&instructions)?;
+            if let Some(reader) = skills.reader_tool() {
+                if model.binding().get("provider").and_then(Value::as_str) == Some("llama.cpp")
+                    && !crate::model::accepts_plain_text(&output_schema)
+                {
+                    return Err(Error::config(
+                        "llama-server cannot combine structured JSON output grammars with the skill reader tool; use `.without_reader_tool()` with preloaded/manual skills or use a string/Value output type",
+                    ));
+                }
+                tools.push(reader);
+            }
         }
         let mut by_name = HashMap::with_capacity(tools.len());
         for tool in &tools {
@@ -747,17 +783,24 @@ where
             tools: by_name,
             subagents,
             limits,
-            input_schema: serde_json::to_value(schema_for!(I)).expect("schema serialization"),
-            output_schema: Arc::new(
-                serde_json::to_value(schema_for!(O)).expect("schema serialization"),
-            ),
+            input_schema,
+            output_schema,
             validate_input: validate::<I>,
             validate_output: validate::<O>,
             authorizer,
             context_policy,
             context_window,
+            skills,
             binding: Arc::default(),
         };
+        if let Some(window) = &definition.context_window
+            && compaction::Density::DEFAULT.tokens(definition.overhead_bytes())
+                >= window.compact_at()
+        {
+            return Err(Error::config(
+                "static agent overhead leaves no room in the context window",
+            ));
+        }
         let binding = definition.compose_binding();
         check_json_depth(&binding).map_err(Error::config)?;
         definition.binding = Arc::new(binding);
@@ -1184,14 +1227,31 @@ impl Definition {
             + encoded_len(&*self.output_schema)
             + self.context_policy.as_ref().map_or(0, |(_, max)| *max)
     }
+    /// Pure per-run active skill evaluation from `state`.
+    fn turn_skills(&self, state: &RunState) -> TurnSkills {
+        match &self.skills {
+            Some(skills) => skills.evaluate_run(state),
+            None => TurnSkills::default(),
+        }
+    }
+    /// Overhead bytes including any per-turn `<active_skills>` section.
+    fn overhead_bytes_for(&self, turn_skills: &TurnSkills) -> usize {
+        self.overhead_bytes() + turn_skills.added_bytes(&self.instructions)
+    }
     /// The estimated prompt of the run's next model turn.
-    fn estimate(&self, state: &RunState, sizes: &mut Sizes) -> compaction::Estimate {
+    fn estimate_with(
+        &self,
+        state: &RunState,
+        sizes: &mut Sizes,
+        turn_skills: &TurnSkills,
+    ) -> compaction::Estimate {
         let pinned = |entry: &HistoryEntry| self.pinned(entry);
         compaction::estimate(
             &state.prior_context,
             &state.history,
             sizes.of(state),
-            self.overhead_bytes(),
+            self.overhead_bytes_for(turn_skills),
+            turn_skills.min_anchor_index,
             &pinned,
         )
     }
@@ -1199,10 +1259,19 @@ impl Definition {
         (self.context_policy.as_ref()).is_some_and(|(policy, _)| policy.pinned(entry))
     }
     /// Where a compaction of the run's context would cut, if it would cover anything.
-    fn cut(&self, state: &RunState, sizes: &mut Sizes, forced: bool) -> Option<usize> {
+    fn cut_with(
+        &self,
+        state: &RunState,
+        sizes: &mut Sizes,
+        forced: bool,
+        turn_skills: &TurnSkills,
+    ) -> Option<usize> {
         let window = self.context_window.as_ref()?;
         let pinned = |entry: &HistoryEntry| self.pinned(entry);
-        let keep_bytes = window.keep_bytes(self.estimate(state, sizes).density, forced);
+        let keep_bytes = window.keep_bytes(
+            self.estimate_with(state, sizes, turn_skills).density,
+            forced,
+        );
         compaction::cut(
             &state.prior_context,
             &state.history,
@@ -1215,19 +1284,43 @@ impl Definition {
     /// Whether a compaction could be made now: there is a window, something to cover, and a
     /// model call left for the turn after it.
     fn can_compact(&self, state: &RunState, sizes: &mut Sizes, forced: bool) -> bool {
+        let turn_skills = self.turn_skills(state);
+        self.can_compact_with(state, sizes, forced, &turn_skills)
+    }
+    fn can_compact_with(
+        &self,
+        state: &RunState,
+        sizes: &mut Sizes,
+        forced: bool,
+        turn_skills: &TurnSkills,
+    ) -> bool {
         state
             .limits
             .max_model_calls
             .saturating_sub(state.usage.model_calls)
             >= 2
             && exhausted(state, true, 0).is_none()
-            && self.cut(state, sizes, forced).is_some()
+            && self.cut_with(state, sizes, forced, turn_skills).is_some()
+    }
+    /// Whether an in-flight `Turn::Chat` (after `model_calls += 1` and `CommitEffect::Steered`)
+    /// can switch cleanly to `Turn::Compact` under the same `ModelInFlight` checkpoint.
+    fn can_switch_to_compact(
+        &self,
+        state: &RunState,
+        sizes: &mut Sizes,
+        turn_skills: &TurnSkills,
+    ) -> bool {
+        state.usage.model_calls < state.limits.max_model_calls
+            && u128::from(state.usage.input_tokens) + u128::from(state.usage.output_tokens)
+                < u128::from(state.limits.max_tokens)
+            && self.cut_with(state, sizes, false, turn_skills).is_some()
     }
     /// Bytes of results the batch's exchange may record, with a context window: what the window
-    /// has room for beside the instructions, tools, the batch's own calls and the entries the run
-    /// always sends.
+    /// has room for beside the instructions, active skills, tools, the batch's own calls and the
+    /// entries the run always sends.
     fn result_budget(&self, state: &RunState, sizes: &mut Sizes) -> Option<usize> {
         let window = self.context_window.as_ref()?;
+        let turn_skills = self.turn_skills(state);
         let pinned = |entry: &HistoryEntry| self.pinned(entry);
         // The exchange being recorded becomes the latest, so the one before it is not pinned.
         let always: usize = (sizes.of(state).1.iter().enumerate())
@@ -1235,16 +1328,89 @@ impl Definition {
             .map(|(_, size)| size + 1)
             .sum();
         let calls = state.pending_response.as_ref().map_or(0, encoded_len);
-        let fixed = self.overhead_bytes() + always + calls;
-        Some(window.exchange_bytes(self.estimate(state, sizes).density, fixed))
+        let fixed = self.overhead_bytes_for(&turn_skills) + always + calls;
+        Some(window.exchange_bytes(
+            self.estimate_with(state, sizes, &turn_skills).density,
+            fixed,
+        ))
     }
     /// Whether the next turn's prompt is estimated to leave less than the window's reserve, and
     /// a compaction can be made first.
     fn compaction_due(&self, state: &RunState, sizes: &mut Sizes) -> bool {
-        (self.context_window.as_ref()).is_some_and(|window| {
-            self.estimate(state, sizes).conservative() >= window.compact_at()
-                && self.can_compact(state, sizes, false)
-        })
+        let Some(window) = self.context_window.as_ref() else {
+            return false;
+        };
+        let turn_skills = self.turn_skills(state);
+        self.estimate_with(state, sizes, &turn_skills)
+            .conservative()
+            >= window.compact_at()
+            && self.can_compact_with(state, sizes, false, &turn_skills)
+    }
+    /// Immutable per-batch skill runtime context for `read_skill`, reconstructed purely from
+    /// `state` so recovery into `Phase::Tools` sees the exact same active and uncompacted-loaded
+    /// sets.
+    fn skill_runtime(
+        &self,
+        state: &RunState,
+        sizes: &mut Sizes,
+    ) -> Option<Arc<SkillRuntimeContext>> {
+        let skills = self.skills.as_ref()?;
+        if !skills.registers_reader_tool() {
+            return None;
+        }
+        let turn_skills = skills.evaluate_run(state);
+        let tool_name = skills.tool_name();
+        let selected_entries: Vec<&HistoryEntry> = select_history(
+            &state.prior_context,
+            &state.history,
+            sizes.of(state),
+            state.limits.max_context_bytes,
+            &mut Vec::new(),
+            0,
+            |entry| self.pinned(entry),
+        )
+        .map(|(selected, _)| selected)
+        .unwrap_or_else(|_| {
+            let floor = compacted(&state.prior_context, &state.history)
+                .map_or(0, |compacted| compacted.floor);
+            state
+                .prior_context
+                .iter()
+                .chain(&state.history)
+                .skip(floor)
+                .collect()
+        });
+        let mut loaded_skills = BTreeSet::new();
+        for entry in selected_entries {
+            if let HistoryEntry::Exchange { response, results } = entry {
+                for (index, result) in results.iter().enumerate() {
+                    if result.is_error {
+                        continue;
+                    }
+                    let matched = |call: &&ToolCall| call.id == result.call_id;
+                    let call = response
+                        .tools
+                        .get(index)
+                        .filter(matched)
+                        .or_else(|| response.tools.iter().find(matched));
+                    if call.is_some_and(|call| call.name == tool_name)
+                        && result.value.get("path").and_then(Value::as_str) == Some("SKILL.md")
+                        && result
+                            .value
+                            .get("instructions")
+                            .and_then(Value::as_str)
+                            .is_some()
+                        && let Some(skill) = result.value.get("skill").and_then(Value::as_str)
+                    {
+                        loaded_skills.insert(skill.to_owned());
+                    }
+                }
+            }
+        }
+        Some(Arc::new(SkillRuntimeContext {
+            active_skills: turn_skills.active_names,
+            loaded_skills,
+        }))
     }
 
     /// One model call: a turn of the conversation, or the summary request of a compaction.
@@ -1254,7 +1420,7 @@ impl Definition {
         sizes: &mut Sizes,
         checkpoint: CommitTarget<'_>,
         control: &RunControl,
-        turn: Turn,
+        mut turn: Turn,
     ) -> Result<()> {
         let model_turn = state
             .usage
@@ -1296,6 +1462,20 @@ impl Definition {
                 },
             );
             commit(checkpoint, state, control).await?;
+            // Recompute active skills and estimates after the dispatch commit so newly applied
+            // `CommitEffect::Steered` entries can activate skills and trigger compaction cleanly
+            // under the same `ModelInFlight` checkpoint.
+            let turn_skills = self.turn_skills(state);
+            let turn_overhead = self.overhead_bytes_for(&turn_skills);
+            if turn == Turn::Chat
+                && let Some(window) = &self.context_window
+                && self.estimate_with(state, sizes, &turn_skills).conservative()
+                    >= window.compact_at()
+                && self.can_switch_to_compact(state, sizes, &turn_skills)
+            {
+                turn = Turn::Compact(CompactionTrigger::Threshold);
+                emit(state, control, ProgressKind::CompactionStarted);
+            }
             let started = Instant::now();
             let operation_cancel = CancellationToken::new();
             let _cancel_guard = operation_cancel.clone().drop_guard();
@@ -1304,7 +1484,7 @@ impl Definition {
                     let window = self
                         .context_window
                         .as_ref()
-                        .map(|window| (window, self.estimate(state, sizes)));
+                        .map(|window| (window, self.estimate_with(state, sizes, &turn_skills)));
                     // Assemble context after the dispatch checkpoint and inside the operation's
                     // deadline, so the checkpoint can contribute history and preparation is bounded.
                     let (mut history, derived_context, derived_bytes) = assemble(
@@ -1318,6 +1498,16 @@ impl Definition {
                         .context_policy
                         .as_ref()
                         .map_or(0, |(_, max)| max.saturating_sub(derived_bytes));
+                    if let Some((window, _)) = window {
+                        let effective_overhead = turn_overhead.saturating_sub(unused_derived);
+                        if compaction::Density::DEFAULT.tokens(effective_overhead)
+                            >= window.compact_at()
+                        {
+                            return Err(Error::context(
+                                "active skills and agent overhead leave no room in the context window",
+                            ));
+                        }
+                    }
                     // A summary request sends what the compaction will cover and its instruction,
                     // not the recent entries it keeps: those are sent as recorded afterwards.
                     // What it sends is the start of the turn's own context, so a provider's
@@ -1325,7 +1515,7 @@ impl Definition {
                     let summary = match (turn, window) {
                         (Turn::Compact(trigger), Some((window, estimate))) => {
                             let forced = trigger.is_forced();
-                            let floor = (self.cut(state, sizes, forced))
+                            let floor = (self.cut_with(state, sizes, forced, &turn_skills))
                                 .ok_or_else(|| Error::context("nothing is left to compact"))?;
                             let kept = (state.prior_context.iter().chain(&state.history))
                                 .skip(floor)
@@ -1333,7 +1523,7 @@ impl Definition {
                                 .count();
                             history.truncate(history.len().saturating_sub(kept));
                             let instruction = window.instruction();
-                            let overhead = self.overhead_bytes().saturating_sub(unused_derived)
+                            let overhead = turn_overhead.saturating_sub(unused_derived)
                                 + instruction.len();
                             let max_bytes =
                                 window.summary_context_bytes(estimate.density, overhead, forced);
@@ -1380,7 +1570,7 @@ impl Definition {
                             Turn::Chat => window.output_room(request_estimate),
                             Turn::Compact(_) => {
                                 let request_overhead =
-                                    self.overhead_bytes().saturating_sub(unused_derived);
+                                    turn_overhead.saturating_sub(unused_derived);
                                 let tokens = (request_estimate.density)
                                     .tokens(request_overhead + encoded_len(&history));
                                 let instruction_tokens = history.last().map_or(0, |entry| {
@@ -1400,9 +1590,14 @@ impl Definition {
                         };
                         remaining_tokens = remaining_tokens.min(room);
                     }
+                    let composed_instructions =
+                        turn_skills.compose_instructions(&self.instructions);
+                    let instructions = composed_instructions
+                        .as_ref()
+                        .unwrap_or(&self.instructions);
                     let request = ModelRequestRef {
                         run_id: state.id,
-                        instructions: &self.instructions,
+                        instructions,
                         config: &self.config,
                         history: &history,
                         derived_context: &derived_context,
@@ -1531,8 +1726,13 @@ impl Definition {
                 cleanup
                     .map_err(|_| Error::provider("model cleanup timed out"))?
                     .map_err(provider_error)?;
-                let summarized =
-                    self.record_compaction(state, sizes, trigger.is_forced(), response_result)?;
+                let summarized = self.record_compaction(
+                    state,
+                    sizes,
+                    trigger.is_forced(),
+                    &turn_skills,
+                    response_result,
+                )?;
                 span.record("summarized", summarized);
                 if (state.usage.input_tokens).saturating_add(state.usage.output_tokens)
                     > state.limits.max_tokens
@@ -1669,11 +1869,12 @@ impl Definition {
         state: &mut RunState,
         sizes: &mut Sizes,
         forced: bool,
+        turn_skills: &TurnSkills,
         response: Result<ModelResponse>,
     ) -> Result<bool> {
         let window = (self.context_window.as_ref())
             .ok_or_else(|| Error::context("compaction needs a context window"))?;
-        let floor = (self.cut(state, sizes, forced))
+        let floor = (self.cut_with(state, sizes, forced, turn_skills))
             .ok_or_else(|| Error::context("nothing is left to compact"))?;
         let (prior, history) = (&state.prior_context, &state.history);
         let answer = match response {
@@ -1813,8 +2014,16 @@ impl Definition {
                 )
                 .await;
             }
-            self.tool_window(state, sizes, checkpoint, control, &startable)
+            if let Some(runtime) = self.skill_runtime(state, sizes) {
+                crate::skill::scope_skill_runtime(
+                    runtime,
+                    self.tool_window(state, sizes, checkpoint, control, &startable),
+                )
                 .await?;
+            } else {
+                self.tool_window(state, sizes, checkpoint, control, &startable)
+                    .await?;
+            }
             if is_expired(state) {
                 return settle(
                     self,

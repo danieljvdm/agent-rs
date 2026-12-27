@@ -136,6 +136,7 @@ async fn serve(agent: Agent) -> agent_rs::Result<()> {
 | `sqlite` | yes | `sqlite::SqliteStore`, a durable store in one file (SQLite is bundled) |
 | `sqlcipher` | | Builds SQLite as SQLCipher, so `SqliteStore::open_with` can encrypt the file with a key you supply |
 | `openai` | yes | `openai::OpenAiModel` (Chat Completions), `openai::OpenAiResponsesModel` (Responses) and `openai::LlamaModel` (a local llama.cpp `llama-server`) |
+| `skills` | yes | `SKILL.md` YAML frontmatter codec (`Skill::parse`, `Skill::from_files`, `Skill::to_files`) and hardened directory loaders (`Skill::from_dir`, `Skills::discover_dir`) |
 | `postgres` | | `postgres::PostgresStore` |
 | `memory` | | `memory::MemoryPolicy`: summaries and retrieval over earlier conversation |
 | `mcp` | | `mcp::McpClient`: tools from an MCP server over stdio |
@@ -150,6 +151,7 @@ With `default-features = false` the crate is the engine, the host and `MemorySto
 - **Errors.** Every call returns one `Error` type. Its variants separate input to fix, work that failed, storage that could not be reached, and a request the store refused.
 - **Providers.** Implement `Model` for another provider. See [model adapters](https://github.com/danieljvdm/agent-rs/blob/main/docs/model-adapters.md).
 - **Context.** A `ContextPolicy` pins history entries, adds derived context to each model call, and replaces earlier runs' tool results with compact references. [Memory](https://github.com/danieljvdm/agent-rs/blob/main/docs/memory.md) is the built-in policy. A [`ContextWindow`](https://github.com/danieljvdm/agent-rs/blob/main/docs/context-compaction.md) keeps a conversation inside the model's window by compacting it into a summary, tells each tool call how much room its result has and refuses one that does not fit, and retries a turn the provider rejects as too large.
+- **Skills.** `Skill` models validated `SKILL.md` bundles and supporting files; `Skills` attaches preloaded, on-demand (`<available_skills>` + `read_skill`), and manual-only skills with deterministic slash-command and predicate activation. See [skills](https://github.com/danieljvdm/agent-rs/blob/main/docs/skills.md).
 - **Subagents.** `AgentBuilder::subagents` lets the model delegate to child agents as tools. See [attached subagents](https://github.com/danieljvdm/agent-rs/blob/main/docs/attached-subagents.md).
 - **Code mode.** `codemode::CodeMode` gives the model one tool that runs a script calling other tools, each call durable as it happens. See [code mode](https://github.com/danieljvdm/agent-rs/blob/main/docs/codemode.md).
 - **Steering.** `Host::steer` adds an instruction to a run that is already going. See [steering](https://github.com/danieljvdm/agent-rs/blob/main/docs/steering.md).

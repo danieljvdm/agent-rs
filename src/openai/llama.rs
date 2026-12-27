@@ -190,12 +190,11 @@ impl Model for LlamaModel {
 /// How the model answers for an output `schema`: as plain text when the schema accepts any
 /// string, and otherwise as JSON in the envelope.
 pub(super) fn answer(schema: &Value) -> Answer {
-    let text = match schema {
-        Value::Bool(true) => true,
-        Value::Object(fields) if fields.is_empty() => true,
-        schema => crate::model::takes_any_text(schema),
-    };
-    if text { Answer::Text } else { Answer::Envelope }
+    if crate::model::accepts_plain_text(schema) {
+        Answer::Text
+    } else {
+        Answer::Envelope
+    }
 }
 
 pub(super) fn request_body(request: ModelRequest) -> Result<Value> {

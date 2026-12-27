@@ -430,7 +430,7 @@ pub(crate) fn latest_exchange(history: &[HistoryEntry]) -> Option<usize> {
 ///
 /// After a compaction its entry is pinned too and sent first, optional entries reach back no
 /// further than the first entry it kept, and no other compaction is sent.
-fn select_history<'a>(
+pub(crate) fn select_history<'a>(
     prior: &'a [HistoryEntry],
     history: &'a [HistoryEntry],
     (prior_sizes, history_sizes): (&[usize], &[usize]),
