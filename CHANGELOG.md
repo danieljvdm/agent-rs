@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.3 (2026-12-27)
+
+### Features
+
+#### Add Agent Skills support behind the `skills` feature
+
+Add `skills::Skill` and `skills::Skills` to load validated `SKILL.md` bundles from memory or disk, render `<skill>` prompts and `<available_skills>` catalogs, and expose a stateless `read_skill` tool for progressive discovery.
+
 ## 0.3.2 (2026-12-23)
 
 ### Features
