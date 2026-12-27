@@ -32,6 +32,8 @@ mod model;
 pub mod openai;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "skills")]
+pub mod skills;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 mod steering;
